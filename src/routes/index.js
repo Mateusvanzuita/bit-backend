@@ -11,7 +11,7 @@ const clubRoutes = require('./clubRoutes');
 const notificationRoutes = require('./notificationRoutes');
 const adminRoutes = require('./adminRoutes');
 const internalRoutes = require('./internalRoutes');
-const vinculoClinicaRoutes = require('./vinculoClinicaRoutes');
+const tutorClinicaRoutes = require('./tutorClinicaRoutes');
 const adocaoRoutes = require('./adocaoRoutes');
 const ongPortalRoutes = require('./ongPortalRoutes');
 const novidadeRoutes = require('./novidadeRoutes');
@@ -19,6 +19,7 @@ const novidadeInternalRoutes = require('./novidadeInternalRoutes');
 const avaliacaoAppRoutes = require('./avaliacaoAppRoutes');
 const versaoAppRoutes = require('./versaoAppRoutes');
 const petshopPortalRoutes = require('./petshopPortalRoutes');
+const vetPortalRoutes = require('./vetPortalRoutes');
 
 
 const router = express.Router();
@@ -45,7 +46,10 @@ router.use('/club', clubRoutes);
 router.use('/notificacoes', notificationRoutes);
 router.use('/admin', adminRoutes);
 router.use('/internal', internalRoutes);
-router.use('/vinculo-clinica', vinculoClinicaRoutes);
+router.use('/vinculo-clinica', tutorClinicaRoutes.vinculo);
+router.use('/clinicas', tutorClinicaRoutes.clinicas);
+router.use('/agendamentos-clinica', tutorClinicaRoutes.agendamentos);
+router.use('/documentos-clinica', tutorClinicaRoutes.documentos);
 router.use('/adocao', adocaoRoutes);
 router.use('/ong-portal', ongPortalRoutes);
 router.use('/novidades', novidadeRoutes);
@@ -53,5 +57,6 @@ router.use('/novidades', novidadeInternalRoutes);
 router.use('/avaliacoes-app', avaliacaoAppRoutes);
 router.use('/app', versaoAppRoutes);
 router.use('/petshop-portal', petshopPortalRoutes);
+router.use('/vet-portal', vetPortalRoutes);
 
 module.exports = router;

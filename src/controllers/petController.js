@@ -1,6 +1,6 @@
 // src/controllers/petController.js
 const petService = require('../services/petService');
-const vinculoClinicaService = require('../services/vinculoClinicaService');
+const tutorClinicaService = require('../services/tutorClinicaService');
 const asyncHandler = require('../utils/asyncHandler');
 
 class PetController {
@@ -64,13 +64,16 @@ class PetController {
     res.status(200).json({ status: 'success', data: { registros } });
   });
 
+  // Compat. com o app publicado: { clinicaNome } da clínica vinculada mais recente (ou null).
   getVinculoClinica = asyncHandler(async (req, res) => {
-    const vinculo = await vinculoClinicaService.obterVinculoDoPet(req.params.id, req.user.id);
-    res.status(200).json({ status: 'success', data: vinculo });
+    const { clinicas } = await tutorClinicaService.listarVinculos(req.user.id, req.params.id);
+    res.status(200).json({ status: 'success', data: clinicas[0] ? { clinicaNome: clinicas[0].clinicaNome } : null });
   });
 
   desvincularClinica = asyncHandler(async (req, res) => {
-    await vinculoClinicaService.desvincular(req.params.id, req.user.id);
+    const { clinicas } = await tutorClinicaService.listarVinculos(req.user.id, req.params.id);
+    if (!clinicas[0]) return res.status(404).json({ status: 'fail', message: 'Este pet não tem vínculo ativo.' });
+    await tutorClinicaService.revogarVinculo(req.user.id, req.params.id, clinicas[0].vinculoId);
     res.status(204).send();
   });
 }

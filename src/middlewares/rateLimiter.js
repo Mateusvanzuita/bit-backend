@@ -74,3 +74,28 @@ exports.petshopUploadLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
 });
+
+// ── Portal do veterinário ─────────────────────────────────────────────────────
+// Upload de imagens/anexos do portal: 300/hora POR CLÍNICA (prontuário tem muitos anexos).
+exports.vetUploadLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 300,
+  message: msg(60),
+  keyGenerator: (req) => (req.vet?.clinicaId ? `vet:${req.vet.clinicaId}` : ipKeyGenerator(req.ip)),
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+// Código de vínculo de 6 dígitos: limita tentativas para impedir força bruta (10 a cada 15 min por clínica/tutor).
+exports.vinculoCodigoLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: msg(15),
+  keyGenerator: (req) => {
+    if (req.vet?.usuarioId) return `vet:${req.vet.usuarioId}`;
+    if (req.user?.id) return `user:${req.user.id}`;
+    return ipKeyGenerator(req.ip);
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});

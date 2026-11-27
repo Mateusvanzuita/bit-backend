@@ -91,6 +91,7 @@ model User {
   favoritosOngs       FavoritoOng[]
   pushToken           String?
   ultimoFavoritadoEm DateTime?
+  agendamentosVet     AgendamentoVet[]
 
   // Código pessoal de indicação (ex.: BITZY-K7M2Q). Gerado sob demanda.
   // Base da fase 2: campo "tem código?" no cadastro, tabela Indicacao e recompensa no Clube.
@@ -185,8 +186,10 @@ model Pet {
   analises AnaliseHistorico[]
   sosAtendimentos SosAtendimento[]
   vacinas Vacina[]
-  registrosClinicos RegistroClinicoApp[]
-  vinculosClinica VinculoClinicaPet[]
+  vinculosPaciente VinculoPaciente[]
+  novidadesClinicas NovidadePet[]
+  agendamentosVet AgendamentoVet[]
+  codigosVinculo CodigoVinculo[]
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -205,61 +208,13 @@ model Vacina {
   doses        DoseVacina[]
   observacoes   String?   @db.Text
 
-  // Preenchidos quando esta vacina veio de um registro feito pela clínica
-  // no CRM (crm-pet-shop-backend), via pet vinculado — ver VinculoClinicaPet.
-  // origemCrmRegistroId garante idempotência: reenviar o mesmo registro
-  // atualiza em vez de duplicar.
-  origemClinica       Boolean @default(false)
-  origemCrmRegistroId String? @unique
-
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
   @@map("vacinas")
 }
 
-// ─────────────────────────────────────────────────────────────
-//  VÍNCULO PET ↔ CLÍNICA (CRM)
-//  Criado quando o tutor confirma, via código, que um Pet do app
-//  corresponde a um Pet cadastrado numa clínica/petshop no CRM.
-// ─────────────────────────────────────────────────────────────
-model VinculoClinicaPet {
-  id           String   @id @default(uuid())
 
-  petId        String
-  pet          Pet      @relation(fields: [petId], references: [id], onDelete: Cascade)
-
-  // Referências soltas ao CRM (banco diferente, sem FK real)
-  crmPetId     String
-  crmPetshopId String
-  crmPetshopNome String
-
-  vinculadoEm  DateTime @default(now())
-
-  @@unique([petId, crmPetId])
-  @@index([petId])
-  @@map("vinculos_clinica_pet")
-}
-
-// Código curto e temporário gerado pelo CRM para o tutor confirmar o
-// vínculo do pet no app. Expira sozinho (expiraEm) e é descartado após
-// uso (usadoEm) — evita reuso indevido do mesmo código.
-model CodigoVinculoClinica {
-  id           String   @id @default(uuid())
-  codigo       String   @unique // 6 dígitos, gerado pelo CRM
-
-  crmPetId       String
-  crmPetshopId   String
-  crmPetshopNome String
-  crmPetNome     String
-
-  criadoEm     DateTime @default(now())
-  expiraEm     DateTime
-  usadoEm      DateTime?
-  usadoPorUserId String?
-
-  @@map("codigos_vinculo_clinica")
-}
 
 model DoseVacina {
   id           String   @id @default(uuid())
@@ -275,47 +230,7 @@ model DoseVacina {
   @@map("doses_vacinas")
 }
 
-model RegistroClinicoApp {
-  id           String   @id @default(uuid())
 
-  petId        String
-  pet          Pet      @relation(fields: [petId], references: [id], onDelete: Cascade)
-
-  tipo         String   // CONSULTA, PROCEDIMENTO, EXAME, OBSERVACAO
-  data         DateTime
-  descricao    String   @db.Text
-  vetNome      String?
-  clinicaNome  String
-
-  origemClinica       Boolean @default(true)
-  origemCrmRegistroId String  @unique
-
-  anexos       AnexoRegistroClinicoApp[]
-
-  criadoEm     DateTime @default(now())
-  atualizadoEm DateTime @updatedAt
-
-  @@index([petId])
-  @@map("registros_clinicos_app")
-}
-
-model AnexoRegistroClinicoApp {
-  id                    String   @id @default(uuid())
-
-  registroClinicoAppId  String
-  registroClinicoApp    RegistroClinicoApp @relation(fields: [registroClinicoAppId], references: [id], onDelete: Cascade)
-
-  nomeArquivo  String
-  url          String
-  tipoArquivo  String
-
-  origemCrmAnexoId String @unique
-
-  criadoEm     DateTime @default(now())
-
-  @@index([registroClinicoAppId])
-  @@map("anexos_registro_clinico_app")
-}
 
 model Dica {
   id          String @id @default(uuid())
@@ -1631,3 +1546,536 @@ enum ObjetivoUsuario {
   EXPLORAR
 }
 
+// ═════════════════════════════════════════════════════════════════════════════
+//  PORTAL DO VETERINÁRIO / CLÍNICA  (vet.bitzy.com.br)
+//  Fonte única do dado clínico. O CRM não guarda mais prontuário, vacina nem vínculo com o app.
+// ═════════════════════════════════════════════════════════════════════════════
+
+enum TipoClinica {
+  CLINICA
+  AUTONOMO
+}
+
+enum PapelVet {
+  ADMIN_CLINICA
+  VETERINARIO
+}
+
+enum StatusVetUsuario {
+  CONVIDADO
+  ATIVO
+  BLOQUEADO
+}
+
+enum CodigoVinculoOrigem {
+  CLINICA // a clínica gera o código para o tutor digitar no app
+  TUTOR   // o tutor gera o código (ou QR) para a clínica digitar no portal
+}
+
+enum StatusVinculoPaciente {
+  ATIVO
+  REVOGADO
+}
+
+enum TipoRegistroClinico {
+  CONSULTA
+  RETORNO
+  VACINACAO
+  VERMIFUGACAO
+  PROCEDIMENTO
+  CIRURGIA
+  EXAME
+  OBSERVACAO
+}
+
+enum StatusRegistroClinico {
+  RASCUNHO
+  FECHADO
+}
+
+enum TipoAgendamentoVet {
+  CONSULTA
+  RETORNO
+  VACINACAO
+  EXAME
+  CIRURGIA
+  OUTRO
+}
+
+enum StatusAgendamentoVet {
+  SOLICITADO
+  AGENDADO
+  CONFIRMADO
+  REMARCACAO_PROPOSTA
+  CONCLUIDO
+  CANCELADO
+  FALTOU
+  RECUSADO
+}
+
+enum OrigemAgendamentoVet {
+  CLINICA
+  TUTOR
+}
+
+enum TipoDocumentoClinico {
+  RECEITA
+  ATESTADO
+  DECLARACAO
+}
+
+enum TipoNovidadePet {
+  REGISTRO
+  VACINA
+  AGENDAMENTO
+  DOCUMENTO
+  VINCULO
+}
+
+model Clinica {
+  id        String      @id @default(uuid())
+  nome      String
+  tipo      TipoClinica @default(CLINICA)
+
+  cnpjCpf   String?
+  telefone  String?
+  whatsapp  String?
+  emailContato String?
+  descricao String?     @db.Text
+  logoUrl   String?
+  bannerUrl String?
+  servicos  String[]
+
+  cep         String?
+  logradouro  String?
+  numero      String?
+  complemento String?
+  bairro      String?
+  cidade      String?
+  estado      String?
+  latitude    Float?
+  longitude   Float?
+
+  // Agenda
+  duracaoPadraoMin        Int     @default(30)
+  antecedenciaMinimaHoras Int     @default(2)
+  confirmacaoAutomatica   Boolean @default(false)
+  lembreteHorasAntes      Int[]   @default([24, 2])
+  fusoOffsetMin           Int     @default(-180)
+
+  // Visibilidade no app (busca de clínicas)
+  perfilPublico      Boolean @default(true)
+  aceitaSolicitacoes Boolean @default(true)
+
+  // Controle do admin: "acessoBloqueado" derruba o login de TODOS os usuários da clínica; "ativo" some da busca do app.
+  // (O administrador da clínica bloqueia pessoas da equipe individualmente em VetUsuario.status.)
+  ativo     Boolean  @default(true)
+  acessoBloqueado Boolean @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  usuarios        VetUsuario[]
+  pacientes       Paciente[]
+  registros       RegistroClinico[]
+  agendamentos    AgendamentoVet[]
+  disponibilidades DisponibilidadeVet[]
+  bloqueios       BloqueioAgenda[]
+  documentos      DocumentoClinico[]
+  notificacoes    NotificacaoVet[]
+  codigosVinculo  CodigoVinculo[]
+  auditoria       AuditoriaVet[]
+
+  @@index([ativo, perfilPublico])
+  @@index([cidade, estado])
+  @@map("clinicas")
+}
+
+model VetUsuario {
+  id         String           @id @default(uuid())
+  clinicaId  String
+  clinica    Clinica          @relation(fields: [clinicaId], references: [id], onDelete: Cascade)
+
+  nome       String
+  email      String           @unique
+  senhaHash  String?
+  papel      PapelVet         @default(ADMIN_CLINICA)
+  status     StatusVetUsuario @default(CONVIDADO)
+
+  // Dados profissionais (obrigatórios para papel VETERINARIO assinar documentos)
+  crmv          String?
+  crmvUf        String?
+  assinaturaUrl String?
+
+  conviteTokenHash String?   @unique
+  conviteExpiraEm  DateTime?
+  conviteEnviadoEm DateTime?
+  criadoPor        String?
+  ultimoLoginEm    DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  refreshTokens    VetRefreshToken[]
+  resetTokens      VetResetToken[]
+  disponibilidades DisponibilidadeVet[]
+  registros        RegistroClinico[]
+  agendamentos     AgendamentoVet[]
+
+  @@index([clinicaId])
+  @@map("vet_usuarios")
+}
+
+model VetRefreshToken {
+  id         String     @id @default(uuid())
+  usuarioId  String
+  usuario    VetUsuario @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
+  familiaId  String
+  tokenHash  String     @unique
+  expiraEm   DateTime
+  usadoEm    DateTime?
+  revogadoEm DateTime?
+  createdAt  DateTime   @default(now())
+
+  @@index([usuarioId])
+  @@index([familiaId])
+  @@map("vet_refresh_tokens")
+}
+
+model VetResetToken {
+  id        String     @id @default(uuid())
+  usuarioId String
+  usuario   VetUsuario @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
+  tokenHash String     @unique
+  expiraEm  DateTime
+  usadoEm   DateTime?
+  createdAt DateTime   @default(now())
+
+  @@index([usuarioId])
+  @@map("vet_reset_tokens")
+}
+
+// Paciente = animal acompanhado por UMA clínica. Pode existir sem o app (avulso) e ser vinculado depois.
+model Paciente {
+  id        String  @id @default(uuid())
+  clinicaId String
+  clinica   Clinica @relation(fields: [clinicaId], references: [id], onDelete: Cascade)
+
+  nome           String
+  especie        Especie
+  raca           String?
+  sexo           SexoPet?
+  dataNascimento DateTime?
+  peso           Float?
+  cor            String?
+  microchip      String?
+  castrado       Boolean  @default(false)
+  alergias       String[]
+  doencasCronicas String[]
+  observacoes    String?  @db.Text
+  fotoUrl        String?
+
+  tutorNome     String
+  tutorTelefone String?
+  tutorEmail    String?
+
+  ativo     Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  vinculos     VinculoPaciente[]
+  registros    RegistroClinico[]
+  vacinas      VacinaPaciente[]
+  documentos   DocumentoClinico[]
+  agendamentos AgendamentoVet[]
+  codigos      CodigoVinculo[]
+
+  @@index([clinicaId, nome])
+  @@map("pacientes")
+}
+
+// Liga um Paciente da clínica a um Pet do app. O tutor pode revogar; o histórico já registrado permanece.
+model VinculoPaciente {
+  id         String                @id @default(uuid())
+  pacienteId String
+  paciente   Paciente              @relation(fields: [pacienteId], references: [id], onDelete: Cascade)
+  petId      String
+  pet        Pet                   @relation(fields: [petId], references: [id], onDelete: Cascade)
+
+  status      StatusVinculoPaciente @default(ATIVO)
+  origem      CodigoVinculoOrigem
+  vinculadoEm DateTime              @default(now())
+  revogadoEm  DateTime?
+  revogadoPor String?
+
+  @@unique([pacienteId, petId])
+  @@index([petId, status])
+  @@map("vinculos_paciente")
+}
+
+model CodigoVinculo {
+  id        String              @id @default(uuid())
+  codigo    String              @unique // 6 dígitos (crypto.randomInt)
+  origem    CodigoVinculoOrigem
+
+  clinicaId  String?
+  clinica    Clinica?  @relation(fields: [clinicaId], references: [id], onDelete: Cascade)
+  pacienteId String?
+  paciente   Paciente? @relation(fields: [pacienteId], references: [id], onDelete: Cascade)
+  petId      String?
+  pet        Pet?      @relation(fields: [petId], references: [id], onDelete: Cascade)
+  userId     String?   // tutor que gerou (origem TUTOR)
+
+  criadoEm  DateTime  @default(now())
+  expiraEm  DateTime
+  usadoEm   DateTime?
+
+  @@index([expiraEm])
+  @@map("codigos_vinculo")
+}
+
+model RegistroClinico {
+  id         String  @id @default(uuid())
+  clinicaId  String
+  clinica    Clinica @relation(fields: [clinicaId], references: [id], onDelete: Cascade)
+  pacienteId String
+  paciente   Paciente @relation(fields: [pacienteId], references: [id], onDelete: Cascade)
+  veterinarioId String
+  veterinario   VetUsuario @relation(fields: [veterinarioId], references: [id])
+
+  tipo   TipoRegistroClinico
+  data   DateTime
+  status StatusRegistroClinico @default(RASCUNHO)
+
+  queixa      String? @db.Text
+  descricao   String  @db.Text // anamnese / exame / evolução (texto principal)
+  diagnostico String? @db.Text
+  conduta     String? @db.Text
+
+  peso        Float?
+  temperatura Float?
+  retornoRecomendadoEm DateTime?
+
+  visivelTutor Boolean @default(true)
+
+  fechadoEm        DateTime?
+  assinaturaNome   String?
+  assinaturaCrmv   String?
+
+  agendamentoId String? @unique
+  agendamento   AgendamentoVet? @relation(fields: [agendamentoId], references: [id], onDelete: SetNull)
+
+  criadoEm     DateTime @default(now())
+  atualizadoEm DateTime @updatedAt
+
+  anexos     AnexoRegistro[]
+  adendos    AdendoRegistro[]
+  vacinas    VacinaPaciente[]
+  documentos DocumentoClinico[]
+
+  @@index([pacienteId, data])
+  @@index([clinicaId, data])
+  @@map("registros_clinicos")
+}
+
+model AdendoRegistro {
+  id         String          @id @default(uuid())
+  registroId String
+  registro   RegistroClinico @relation(fields: [registroId], references: [id], onDelete: Cascade)
+  autorId    String
+  autorNome  String
+  texto      String          @db.Text
+  criadoEm   DateTime        @default(now())
+
+  @@index([registroId])
+  @@map("adendos_registro")
+}
+
+model AnexoRegistro {
+  id          String          @id @default(uuid())
+  registroId  String
+  registro    RegistroClinico @relation(fields: [registroId], references: [id], onDelete: Cascade)
+  nomeArquivo String
+  url         String
+  tipoArquivo String
+  criadoEm    DateTime        @default(now())
+
+  @@index([registroId])
+  @@map("anexos_registro")
+}
+
+// Vacina/vermífugo aplicado pela clínica. O app lê junto com as vacinas do próprio tutor (sem espelhar tabelas).
+model VacinaPaciente {
+  id         String   @id @default(uuid())
+  clinicaId  String
+  pacienteId String
+  paciente   Paciente @relation(fields: [pacienteId], references: [id], onDelete: Cascade)
+  registroId String?
+  registro   RegistroClinico? @relation(fields: [registroId], references: [id], onDelete: SetNull)
+  veterinarioId String
+
+  nome         String
+  categoria    String   // "vaccine" | "dewormer"
+  tipoDose     String   // "1ª dose", "Reforço anual"...
+  lote         String?
+  fabricante   String?
+  dataAplicada DateTime
+  proximaDose  DateTime?
+  observacoes  String?  @db.Text
+
+  lembreteEnviadoEm DateTime?
+  criadoEm DateTime @default(now())
+
+  @@index([pacienteId, dataAplicada])
+  @@index([proximaDose])
+  @@map("vacinas_paciente")
+}
+
+model DocumentoClinico {
+  id         String   @id @default(uuid())
+  clinicaId  String
+  clinica    Clinica  @relation(fields: [clinicaId], references: [id], onDelete: Cascade)
+  pacienteId String
+  paciente   Paciente @relation(fields: [pacienteId], references: [id], onDelete: Cascade)
+  registroId String?
+  registro   RegistroClinico? @relation(fields: [registroId], references: [id], onDelete: SetNull)
+  veterinarioId String
+
+  tipo      TipoDocumentoClinico
+  titulo    String
+  corpo     String   @db.Text
+  itens     Json?    // receita: [{ medicamento, posologia, duracao }]
+  numero    String   @unique // código de verificação impresso no PDF
+  visivelTutor Boolean @default(true)
+
+  assinaturaNome String
+  assinaturaCrmv String
+  emitidoEm DateTime @default(now())
+
+  @@index([pacienteId, emitidoEm])
+  @@map("documentos_clinicos")
+}
+
+// Horário de atendimento semanal de um profissional (minutos desde 00:00 no fuso da clínica).
+model DisponibilidadeVet {
+  id            String     @id @default(uuid())
+  clinicaId     String
+  clinica       Clinica    @relation(fields: [clinicaId], references: [id], onDelete: Cascade)
+  veterinarioId String
+  veterinario   VetUsuario @relation(fields: [veterinarioId], references: [id], onDelete: Cascade)
+  diaSemana     Int        // 0 = domingo ... 6 = sábado
+  inicioMin     Int
+  fimMin        Int
+
+  @@index([clinicaId, diaSemana])
+  @@map("disponibilidades_vet")
+}
+
+model BloqueioAgenda {
+  id            String   @id @default(uuid())
+  clinicaId     String
+  clinica       Clinica  @relation(fields: [clinicaId], references: [id], onDelete: Cascade)
+  veterinarioId String?  // nulo = a clínica inteira
+  inicio        DateTime
+  fim           DateTime
+  motivo        String?
+  criadoEm      DateTime @default(now())
+
+  @@index([clinicaId, inicio])
+  @@map("bloqueios_agenda")
+}
+
+model AgendamentoVet {
+  id        String  @id @default(uuid())
+  clinicaId String
+  clinica   Clinica @relation(fields: [clinicaId], references: [id], onDelete: Cascade)
+  pacienteId String?
+  paciente   Paciente? @relation(fields: [pacienteId], references: [id], onDelete: SetNull)
+  veterinarioId String?
+  veterinario   VetUsuario? @relation(fields: [veterinarioId], references: [id], onDelete: SetNull)
+
+  // Quando o pedido vem do app
+  solicitanteUserId String?
+  solicitante       User?   @relation(fields: [solicitanteUserId], references: [id], onDelete: SetNull)
+  petId             String?
+  pet               Pet?    @relation(fields: [petId], references: [id], onDelete: SetNull)
+
+  tipo    TipoAgendamentoVet   @default(CONSULTA)
+  status  StatusAgendamentoVet @default(AGENDADO)
+  origem  OrigemAgendamentoVet @default(CLINICA)
+
+  inicio DateTime
+  fim    DateTime
+  motivo      String? @db.Text // escrito pelo tutor
+  observacoes String? @db.Text // interno da clínica
+
+  // Resposta da clínica / proposta de novo horário
+  respostaClinica String?
+  novoInicioProposto DateTime?
+  novoFimProposto    DateTime?
+
+  confirmadoTutorEm DateTime?
+  canceladoPor      String?   // "CLINICA" | "TUTOR"
+  canceladoEm       DateTime?
+  motivoCancelamento String?
+
+  lembretesEnviados Int[] @default([])
+
+  criadoEm     DateTime @default(now())
+  atualizadoEm DateTime @updatedAt
+
+  registro RegistroClinico?
+
+  @@index([clinicaId, inicio])
+  @@index([veterinarioId, inicio])
+  @@index([solicitanteUserId])
+  @@index([status, inicio])
+  @@map("agendamentos_vet")
+}
+
+// Caixa de notificações do portal (compartilhada pela clínica).
+model NotificacaoVet {
+  id        String  @id @default(uuid())
+  clinicaId String
+  clinica   Clinica @relation(fields: [clinicaId], references: [id], onDelete: Cascade)
+
+  titulo   String
+  mensagem String
+  tipo     String   // SOLICITACAO | CONFIRMACAO | CANCELAMENTO | REMARCACAO | VINCULO | SISTEMA
+  pathKey  String?
+  lida     Boolean  @default(false)
+  criadaEm DateTime @default(now())
+  lidaEm   DateTime?
+
+  @@index([clinicaId, lida, criadaEm])
+  @@map("notificacoes_vet")
+}
+
+// "Bolinha vermelha" no pet do app: tudo que a clínica registrou e o tutor ainda não viu.
+model NovidadePet {
+  id         String          @id @default(uuid())
+  petId      String
+  pet        Pet             @relation(fields: [petId], references: [id], onDelete: Cascade)
+  tipo       TipoNovidadePet
+  refId      String?
+  clinicaNome String
+  titulo     String
+  criadaEm   DateTime        @default(now())
+  vistaEm    DateTime?
+
+  @@index([petId, vistaEm])
+  @@map("novidades_pet")
+}
+
+model AuditoriaVet {
+  id        String   @id @default(uuid())
+  clinicaId String
+  clinica   Clinica  @relation(fields: [clinicaId], references: [id], onDelete: Cascade)
+  usuarioId String?
+  acao      String
+  recurso   String
+  recursoId String?
+  criadoEm  DateTime @default(now())
+
+  @@index([clinicaId, criadoEm])
+  @@map("auditoria_vet")
+}

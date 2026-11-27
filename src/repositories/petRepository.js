@@ -63,13 +63,6 @@ async findAniversariantes() {
         AND EXTRACT(YEAR  FROM n.d) < EXTRACT(YEAR FROM h.d)
     `;
   }
-  async findRegistrosClinicosByPetId(petId) {
-    return await prisma.registroClinicoApp.findMany({
-      where: { petId },
-      include: { anexos: true },
-      orderBy: { data: 'desc' },
-    });
-  }
 }
 
 

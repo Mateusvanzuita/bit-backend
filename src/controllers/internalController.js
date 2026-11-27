@@ -1,6 +1,5 @@
 const clubService = require('../services/clubService');
 const ofertaService = require('../services/ofertaService');
-const vinculoClinicaService = require('../services/vinculoClinicaService');
 const petShopRepository = require('../repositories/petShopRepository');
 const asyncHandler = require('../utils/asyncHandler');
 const { AppError } = require('../middlewares/errorHandler');
@@ -30,32 +29,6 @@ class InternalController {
     const petShop = await buscarPetShopPorCrmId(req.params.crmPetshopId);
     const cupons = await clubService.usoCuponsDoCrm(petShop.id);
     res.status(200).json({ status: 'success', data: { cupons } });
-  });
-
-  // POST /internal/vinculo-clinica/gerar-codigo
-  gerarCodigoVinculo = asyncHandler(async (req, res) => {
-    const resultado = await vinculoClinicaService.gerarCodigo(req.body);
-    res.status(201).json({ status: 'success', data: resultado });
-  });
-
-  // POST /internal/vinculo-clinica/sincronizar-registro
-  sincronizarRegistroClinico = asyncHandler(async (req, res) => {
-    const { crmPetId, ...dados } = req.body;
-    const registro = await vinculoClinicaService.sincronizarRegistroClinico(crmPetId, dados);
-    res.status(200).json({ status: 'success', data: { registro, sincronizado: !!registro } });
-  });
-
-  // POST /internal/vinculo-clinica/sincronizar-anexo
-  sincronizarAnexo = asyncHandler(async (req, res) => {
-    const anexo = await vinculoClinicaService.sincronizarAnexo(req.body);
-    res.status(200).json({ status: 'success', data: { anexo, sincronizado: !!anexo } });
-  });
-
-  // POST /internal/vinculo-clinica/sincronizar-vacina
-  sincronizarVacina = asyncHandler(async (req, res) => {
-    const { crmPetId, ...dadosVacina } = req.body;
-    const vacina = await vinculoClinicaService.sincronizarVacina(crmPetId, dadosVacina);
-    res.status(200).json({ status: 'success', data: { vacina, sincronizado: !!vacina } });
   });
 
   // POST /internal/petshops/by-crm/:crmPetshopId/cupons

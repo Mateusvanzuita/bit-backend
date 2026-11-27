@@ -1,0 +1,2283 @@
+
+================================================================
+ARQUIVO: src/routes/petshopPortalRoutes.js
+================================================================
+
+// src/routes/petshopPortalRoutes.js
+// Montar em src/routes/index.js:   router.use('/petshop-portal', require('./petshopPortalRoutes'));
+const express = require('express');
+const petshopCsrf = require('../middlewares/petshopCsrf');
+const authPetShop = require('../middlewares/authPetShop');
+const petshopUpload = require('../middlewares/petshopUpload');
+const { portalAuthLimiter, petshopUploadLimiter } = require('../middlewares/rateLimiter');
+const { portalErrorHandler } = require('../utils/petshopErrors');
+const auth = require('../controllers/petshopPortalAuthController');
+const c = require('../controllers/petshopPortalController');
+
+const router = express.Router();
+
+// Toda requisição do portal precisa do cabeçalho X-Requested-With (defesa extra contra CSRF).
+router.use(petshopCsrf);
+// Respostas com dados de pessoas e sessões nunca ficam em cache.
+router.use((req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
+
+// ── Autenticação (públicas) ─────────────────────────────────────────────────
+router.get('/auth/convite/:token', portalAuthLimiter, auth.consultarConvite);
+router.post('/auth/primeiro-acesso', portalAuthLimiter, auth.primeiroAcesso);
+router.post('/auth/login', portalAuthLimiter, auth.login);
+router.post('/auth/refresh', portalAuthLimiter, auth.refresh);
+router.post('/auth/logout', auth.logout);
+router.post('/auth/esqueci-senha', portalAuthLimiter, auth.esqueciSenha);
+router.post('/auth/redefinir-senha', portalAuthLimiter, auth.redefinirSenha);
+
+// ── Protegidas: pet shop pelo token ─────────────────────────────────────────
+router.use(authPetShop);
+
+router.get('/me', auth.me);
+router.get('/dashboard', c.dashboard);
+router.get('/metricas', c.metricas);
+router.get('/interacoes', c.interacoes);
+
+router.get('/perfil', c.obterPerfil);
+router.patch('/perfil', c.atualizarPerfil);
+
+router.get('/cupons', c.listarCupons);
+router.post('/cupons', c.criarCupom);
+router.get('/cupons/:id', c.obterCupom);
+router.patch('/cupons/:id', c.atualizarCupom);
+router.patch('/cupons/:id/status', c.statusCupom);
+
+router.get('/ofertas', c.listarOfertas);
+router.post('/ofertas', c.criarOferta);
+router.get('/ofertas/:id', c.obterOferta);
+router.patch('/ofertas/:id', c.atualizarOferta);
+router.patch('/ofertas/:id/status', c.statusOferta);
+
+router.post('/uploads/:tipo', petshopUploadLimiter, petshopUpload, c.upload);
+
+router.use(portalErrorHandler);
+
+module.exports = router;
+
+
+
+================================================================
+ARQUIVO: src/controllers/petshopPortalAuthController.js
+================================================================
+
+// src/controllers/petshopPortalAuthController.js
+const asyncHandler = require('../utils/asyncHandler');
+const env = require('../config/env');
+const auth = require('../services/petshopAuthService');
+
+const COOKIE = 'bitzy_petshop_rt';
+const COOKIE_PATH = '/api/v1/petshop-portal/auth';
+
+function cookieOpts() {
+  return {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+    domain: env.petshopPortal?.cookieDomain,
+    path: COOKIE_PATH, // o cookie só viaja para as rotas de auth
+  };
+}
+
+const setRefresh = (res, raw) =>
+  res.cookie(COOKIE, raw, { ...cookieOpts(), maxAge: (env.petshopPortal?.refreshTtlDias ?? 30) * 86400000 });
+const clearRefresh = (res) => res.clearCookie(COOKIE, cookieOpts());
+
+// Lê o cookie sem depender de cookie-parser.
+function lerRefresh(req) {
+  const raw = req.headers.cookie;
+  if (!raw) return null;
+  for (const parte of raw.split(';')) {
+    const i = parte.indexOf('=');
+    if (i > 0 && parte.slice(0, i).trim() === COOKIE) return decodeURIComponent(parte.slice(i + 1).trim());
+  }
+  return null;
+}
+
+const ok = (res, data, status = 200) => res.status(status).json({ status: 'success', data });
+
+exports.consultarConvite = asyncHandler(async (req, res) => ok(res, await auth.consultarConvite(req.params.token)));
+
+exports.primeiroAcesso = asyncHandler(async (req, res) => ok(res, await auth.primeiroAcesso(req.body.token, req.body.senha)));
+
+exports.login = asyncHandler(async (req, res) => {
+  const { accessToken, refreshToken, usuario, petShop } = await auth.login(req.body.email, req.body.senha);
+  setRefresh(res, refreshToken);
+  ok(res, { accessToken, usuario, petShop });
+});
+
+exports.refresh = asyncHandler(async (req, res) => {
+  try {
+    const { accessToken, refreshToken } = await auth.refresh(lerRefresh(req));
+    setRefresh(res, refreshToken);
+    ok(res, { accessToken });
+  } catch (e) {
+    // Sessão inválida/bloqueada: limpa o cookie para o portal não insistir.
+    if (e.statusCode === 401 || e.code === 'ACESSO_BLOQUEADO') clearRefresh(res);
+    throw e;
+  }
+});
+
+exports.logout = asyncHandler(async (req, res) => {
+  await auth.logout(lerRefresh(req));
+  clearRefresh(res);
+  ok(res, { ok: true });
+});
+
+exports.esqueciSenha = asyncHandler(async (req, res) => {
+  await auth.esqueciSenha(req.body.email);
+  ok(res, { ok: true }); // sempre a mesma resposta
+});
+
+exports.redefinirSenha = asyncHandler(async (req, res) => {
+  await auth.redefinirSenha(req.body.token, req.body.senha);
+  ok(res, { ok: true });
+});
+
+exports.me = asyncHandler(async (req, res) => ok(res, await auth.me(req.petshop.usuarioId)));
+
+
+
+================================================================
+ARQUIVO: src/services/petshopAuthService.js
+================================================================
+
+// src/services/petshopAuthService.js
+// Autenticação do portal do pet shop: convite, primeiro acesso, login, refresh (rotativo), logout, recuperação de senha.
+// Mesmo desenho do ongAuthService, com tabelas e segredo próprios.
+const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
+const jwt = require('jsonwebtoken');
+const prisma = require('../config/database');
+const env = require('../config/env');
+const emailService = require('./emailService');
+const { PortalError } = require('../utils/petshopErrors');
+
+const RESET_VALIDADE_MS = 60 * 60 * 1000; // 1 hora
+const GRACE_REFRESH_MS = 10 * 1000;        // duas abas renovando juntas não derrubam a sessão
+const BCRYPT_COST = 12;
+// Hash fictício: gasta o mesmo tempo quando o e-mail não existe (evita descobrir e-mails pelo tempo de resposta).
+const HASH_FALSO = '$2a$12$C6UzMDM.H6dfI/f/IKcEeO5b1Z5kq1p2kZ6rjkYQmQZs4xWmJ5J9u';
+
+const sha256 = (t) => crypto.createHash('sha256').update(t).digest('hex');
+const novoToken = () => crypto.randomBytes(32).toString('base64url');
+const normEmail = (e) => String(e || '').trim().toLowerCase();
+const TOKEN_FORMATO = /^[A-Za-z0-9_-]{20,100}$/;
+
+const MSG_CREDENCIAIS = 'E-mail ou senha incorretos.';
+const MSG_LINK = 'Este link é inválido ou já foi usado.';
+
+function validarSenha(senha) {
+  if (typeof senha !== 'string' || senha.length < 8) {
+    throw new PortalError('A senha precisa ter pelo menos 8 caracteres.', 400, 'SENHA_FRACA');
+  }
+  if (senha.length > 72) throw new PortalError('A senha pode ter no máximo 72 caracteres.', 400, 'SENHA_FRACA');
+  if (!/[A-Za-z]/.test(senha) || !/\d/.test(senha)) {
+    throw new PortalError('Use letras e números na senha.', 400, 'SENHA_FRACA');
+  }
+}
+
+function assinarAcesso(usuario) {
+  if (!env.petshopPortal?.jwtSecret) throw new PortalError('Serviço indisponível.', 503, 'CONFIG');
+  return jwt.sign({ type: 'petshop', petShopId: usuario.petShopId }, env.petshopPortal.jwtSecret, {
+    subject: usuario.id,
+    expiresIn: env.petshopPortal.accessTtl,
+    issuer: 'bitzy-petshop',
+    algorithm: 'HS256',
+  });
+}
+
+const incluirPetShop = {
+  petShop: { select: { id: true, nome: true, logoUrl: true, ativo: true, aprovado: true, planoAtivo: true } },
+};
+
+const serializarPetShop = (p) => ({
+  id: p.id, nome: p.nome, logoUrl: p.logoUrl, ativo: p.ativo, aprovado: p.aprovado, planoAtivo: p.planoAtivo,
+});
+
+const serializarSessao = (u) => ({
+  usuario: { id: u.id, nome: u.nome, email: u.email },
+  petShop: serializarPetShop(u.petShop),
+});
+
+// O bloqueio é do ACESSO (feito pelo admin). Pet shop pausado no app (ativo=false) ainda entra no portal e vê o aviso.
+const bloqueado = (u) => u.status === 'BLOQUEADO';
+const erroBloqueio = () =>
+  new PortalError('O acesso deste pet shop está bloqueado. Fale com a equipe Bitzy.', 403, 'ACESSO_BLOQUEADO');
+
+async function emitirRefresh(usuarioId, familiaId = crypto.randomUUID()) {
+  const raw = novoToken();
+  const dias = env.petshopPortal?.refreshTtlDias ?? 30;
+  await prisma.petShopRefreshToken.create({
+    data: { usuarioId, familiaId, tokenHash: sha256(raw), expiraEm: new Date(Date.now() + dias * 86400000) },
+  });
+  return raw;
+}
+
+class PetShopAuthService {
+  // ── Convite ───────────────────────────────────────────────────────────────
+  async _conviteValido(token) {
+    if (!TOKEN_FORMATO.test(String(token || ''))) throw new PortalError(MSG_LINK, 404, 'CONVITE_INVALIDO');
+    const u = await prisma.petShopUsuario.findUnique({
+      where: { conviteTokenHash: sha256(token) },
+      include: incluirPetShop,
+    });
+    if (!u || u.status !== 'CONVIDADO') throw new PortalError(MSG_LINK, 404, 'CONVITE_INVALIDO');
+    if (!u.conviteExpiraEm || u.conviteExpiraEm < new Date()) {
+      throw new PortalError('Este convite expirou. Peça um novo à equipe Bitzy.', 410, 'CONVITE_EXPIRADO');
+    }
+    return u;
+  }
+
+  async consultarConvite(token) {
+    const u = await this._conviteValido(token);
+    return { email: u.email, nome: u.nome, petShopNome: u.petShop.nome };
+  }
+
+  async primeiroAcesso(token, senha) {
+    validarSenha(senha);
+    const u = await this._conviteValido(token);
+    const senhaHash = await bcrypt.hash(senha, BCRYPT_COST);
+    // Atômico: se dois cliques/abas usarem o mesmo link, só um passa.
+    const r = await prisma.petShopUsuario.updateMany({
+      where: { id: u.id, status: 'CONVIDADO', conviteTokenHash: sha256(token), conviteExpiraEm: { gt: new Date() } },
+      data: { senhaHash, status: 'ATIVO', conviteTokenHash: null, conviteExpiraEm: null },
+    });
+    if (r.count === 0) throw new PortalError(MSG_LINK, 404, 'CONVITE_INVALIDO');
+    return { email: u.email };
+  }
+
+  // ── Login / sessão ────────────────────────────────────────────────────────
+  async login(email, senha) {
+    const u = await prisma.petShopUsuario.findUnique({ where: { email: normEmail(email) }, include: incluirPetShop });
+    const ok = await bcrypt.compare(String(senha || ''), u?.senhaHash || HASH_FALSO);
+    if (!u || !u.senhaHash || !ok) throw new PortalError(MSG_CREDENCIAIS, 401, 'CREDENCIAIS_INVALIDAS');
+    // Só depois de acertar a senha dizemos que está bloqueado (não revela e-mails).
+    if (bloqueado(u)) throw erroBloqueio();
+
+    await prisma.petShopUsuario.update({ where: { id: u.id }, data: { ultimoLoginEm: new Date() } });
+    const refreshToken = await emitirRefresh(u.id);
+    return { accessToken: assinarAcesso(u), refreshToken, ...serializarSessao(u) };
+  }
+
+  async refresh(rawToken) {
+    const nao = () => new PortalError('Sessão expirada.', 401, 'SESSAO_EXPIRADA');
+    if (!rawToken || !TOKEN_FORMATO.test(rawToken)) throw nao();
+
+    const t = await prisma.petShopRefreshToken.findUnique({
+      where: { tokenHash: sha256(rawToken) },
+      include: { usuario: { include: incluirPetShop } },
+    });
+    if (!t || t.revogadoEm || t.expiraEm < new Date()) throw nao();
+
+    if (t.usadoEm) {
+      // Token já trocado. Logo depois: provável corrida entre abas (só recusa). Muito depois: reuso suspeito → derruba a sessão.
+      if (Date.now() - t.usadoEm.getTime() > GRACE_REFRESH_MS) await this._revogarFamilia(t.familiaId);
+      throw nao();
+    }
+    if (bloqueado(t.usuario) || t.usuario.status !== 'ATIVO') {
+      await this._revogarFamilia(t.familiaId);
+      throw erroBloqueio();
+    }
+
+    // Rotação atômica: só uma requisição consegue "gastar" este token.
+    const r = await prisma.petShopRefreshToken.updateMany({
+      where: { id: t.id, usadoEm: null, revogadoEm: null },
+      data: { usadoEm: new Date() },
+    });
+    if (r.count === 0) throw nao();
+
+    const refreshToken = await emitirRefresh(t.usuarioId, t.familiaId);
+    return { accessToken: assinarAcesso(t.usuario), refreshToken };
+  }
+
+  async _revogarFamilia(familiaId) {
+    await prisma.petShopRefreshToken.updateMany({ where: { familiaId, revogadoEm: null }, data: { revogadoEm: new Date() } });
+  }
+
+  async logout(rawToken) {
+    if (!rawToken || !TOKEN_FORMATO.test(rawToken)) return;
+    const t = await prisma.petShopRefreshToken.findUnique({ where: { tokenHash: sha256(rawToken) } });
+    if (t) await this._revogarFamilia(t.familiaId);
+  }
+
+  async me(usuarioId) {
+    const u = await prisma.petShopUsuario.findUnique({ where: { id: usuarioId }, include: incluirPetShop });
+    if (!u) throw new PortalError('Sessão expirada.', 401, 'SESSAO_EXPIRADA');
+    if (bloqueado(u)) throw erroBloqueio();
+    return serializarSessao(u);
+  }
+
+  // ── Recuperação de senha ──────────────────────────────────────────────────
+  // Resposta SEMPRE igual (existindo ou não o e-mail), para não revelar quem tem acesso.
+  async esqueciSenha(email) {
+    const u = await prisma.petShopUsuario.findUnique({ where: { email: normEmail(email) } });
+    if (!u || u.status !== 'ATIVO') return;
+
+    const raw = novoToken();
+    await prisma.$transaction([
+      prisma.petShopResetToken.deleteMany({ where: { usuarioId: u.id, usadoEm: null } }),
+      prisma.petShopResetToken.create({
+        data: { usuarioId: u.id, tokenHash: sha256(raw), expiraEm: new Date(Date.now() + RESET_VALIDADE_MS) },
+      }),
+    ]);
+    const link = `${env.petshopPortalUrl}/redefinir-senha?token=${raw}`;
+    try {
+      await emailService.sendPetShopResetSenha(u.email, u.nome, link);
+    } catch (e) {
+      console.error('Falha ao enviar e-mail de redefinição (pet shop):', e.message);
+    }
+  }
+
+  async redefinirSenha(token, senha) {
+    validarSenha(senha);
+    const invalido = () => new PortalError('Este link é inválido ou expirou. Peça um novo.', 410, 'RESET_INVALIDO');
+    if (!TOKEN_FORMATO.test(String(token || ''))) throw invalido();
+
+    const t = await prisma.petShopResetToken.findUnique({
+      where: { tokenHash: sha256(token) },
+      include: { usuario: true },
+    });
+    if (!t || t.usadoEm || t.expiraEm < new Date() || t.usuario.status !== 'ATIVO') throw invalido();
+
+    const senhaHash = await bcrypt.hash(senha, BCRYPT_COST);
+    const r = await prisma.petShopResetToken.updateMany({
+      where: { id: t.id, usadoEm: null, expiraEm: { gt: new Date() } },
+      data: { usadoEm: new Date() },
+    });
+    if (r.count === 0) throw invalido();
+
+    await prisma.$transaction([
+      prisma.petShopUsuario.update({ where: { id: t.usuarioId }, data: { senhaHash } }),
+      // Trocou a senha: todas as sessões abertas caem.
+      prisma.petShopRefreshToken.updateMany({ where: { usuarioId: t.usuarioId, revogadoEm: null }, data: { revogadoEm: new Date() } }),
+    ]);
+  }
+}
+
+module.exports = new PetShopAuthService();
+module.exports.sha256 = sha256;
+
+
+
+================================================================
+ARQUIVO: src/middlewares/authPetShop.js
+================================================================
+
+// src/middlewares/authPetShop.js
+// Protege /petshop-portal/*. Token assinado com PETSHOP_JWT_SECRET e claim type:'petshop'.
+// `petShopId` e `usuarioId` vêm SEMPRE do token (e do banco), nunca do corpo/URL.
+const jwt = require('jsonwebtoken');
+const prisma = require('../config/database');
+const env = require('../config/env');
+const { PortalError } = require('../utils/petshopErrors');
+
+async function authPetShop(req, res, next) {
+  try {
+    const h = req.headers.authorization;
+    if (!h || !h.startsWith('Bearer ')) throw new PortalError('Faça login para continuar.', 401, 'NAO_AUTENTICADO');
+    if (!env.petshopPortal?.jwtSecret) throw new PortalError('Serviço indisponível.', 503, 'CONFIG');
+
+    let decoded;
+    try {
+      decoded = jwt.verify(h.slice(7), env.petshopPortal.jwtSecret, { algorithms: ['HS256'], issuer: 'bitzy-petshop' });
+    } catch {
+      throw new PortalError('Sessão expirada.', 401, 'SESSAO_EXPIRADA');
+    }
+    if (decoded.type !== 'petshop' || !decoded.sub || !decoded.petShopId) {
+      throw new PortalError('Sessão inválida.', 401, 'SESSAO_EXPIRADA');
+    }
+
+    // Confere no banco a cada requisição: bloquear no admin vale na hora, não só quando o token vencer.
+    const u = await prisma.petShopUsuario.findUnique({
+      where: { id: decoded.sub },
+      select: { id: true, petShopId: true, status: true },
+    });
+    if (!u || u.petShopId !== decoded.petShopId) throw new PortalError('Sessão expirada.', 401, 'SESSAO_EXPIRADA');
+    if (u.status === 'BLOQUEADO') {
+      throw new PortalError('O acesso deste pet shop está bloqueado. Fale com a equipe Bitzy.', 403, 'ACESSO_BLOQUEADO');
+    }
+    if (u.status !== 'ATIVO') throw new PortalError('Sessão expirada.', 401, 'SESSAO_EXPIRADA');
+
+    req.petshop = { usuarioId: u.id, petShopId: u.petShopId };
+    next();
+  } catch (e) {
+    next(e);
+  }
+}
+
+module.exports = authPetShop;
+
+
+
+================================================================
+ARQUIVO: src/middlewares/petshopCsrf.js
+================================================================
+
+// src/middlewares/petshopCsrf.js
+// Defesa extra contra CSRF (além de SameSite=Lax + CORS com lista de origens): exige o cabeçalho customizado do portal.
+const { PortalError } = require('../utils/petshopErrors');
+
+const VALOR = 'bitzy-petshop-portal';
+
+module.exports = function petshopCsrf(req, res, next) {
+  if (req.method === 'OPTIONS') return next();
+  if (req.headers['x-requested-with'] !== VALOR) {
+    return next(new PortalError('Requisição não autorizada.', 403, 'CSRF'));
+  }
+  next();
+};
+
+
+
+================================================================
+ARQUIVO: src/utils/petshopErrors.js
+================================================================
+
+// src/utils/petshopErrors.js
+// O portal do pet shop usa o MESMO tipo de erro do portal da ONG ({ status:'fail', message, code }),
+// então o front reaproveita a mesma leitura de erros. Só trocamos o nome para ficar claro no código.
+const { OngError, ongErrorHandler } = require('./ongErrors');
+
+module.exports = { PortalError: OngError, portalErrorHandler: ongErrorHandler };
+
+
+
+================================================================
+ARQUIVO: src/services/petshopAcessoService.js
+================================================================
+
+// src/services/petshopAcessoService.js
+// Gestão do ACESSO dos pet shops ao portal e acompanhamento da loja, para o admin do CRM
+// (chamado só por rotas /internal, protegidas pela chave servidor-a-servidor).
+const crypto = require('crypto');
+const prisma = require('../config/database');
+const env = require('../config/env');
+const emailService = require('./emailService');
+const painel = require('./petshopPortalPainelService');
+const { AppError } = require('../middlewares/errorHandler');
+
+const CONVITE_VALIDADE_MS = 7 * 24 * 60 * 60 * 1000; // 7 dias
+
+const sha256 = (txt) => crypto.createHash('sha256').update(txt).digest('hex');
+const novoToken = () => crypto.randomBytes(32).toString('base64url');
+const emailNormalizado = (e) => String(e).trim().toLowerCase();
+
+// Status mostrado ao admin. O convite que venceu vira CONVITE_EXPIRADO (não é gravado).
+function statusDoAcesso(u) {
+  if (u.status === 'CONVIDADO' && (!u.conviteExpiraEm || u.conviteExpiraEm < new Date())) return 'CONVITE_EXPIRADO';
+  return u.status;
+}
+
+function serializarAcesso(u) {
+  if (!u) return null;
+  return {
+    usuarioId: u.id, nome: u.nome, email: u.email, status: statusDoAcesso(u),
+    conviteEnviadoEm: u.conviteEnviadoEm,
+    conviteExpiraEm: u.status === 'CONVIDADO' ? u.conviteExpiraEm : null,
+    ultimoLoginEm: u.ultimoLoginEm,
+  };
+}
+
+const ACESSO_SELECT = { id: true, nome: true, email: true, status: true, conviteEnviadoEm: true, conviteExpiraEm: true, ultimoLoginEm: true };
+const primeiro = (petShopId) => prisma.petShopUsuario.findFirst({ where: { petShopId }, orderBy: { createdAt: 'asc' } });
+
+class PetShopAcessoService {
+  async _petShop(id) {
+    const p = await prisma.petShop.findUnique({ where: { id } });
+    if (!p) throw new AppError('Pet shop não encontrado.', 404);
+    return p;
+  }
+
+  // ── Detalhe e acompanhamento (monitoramento no admin) ─────────────────────
+  async detalhar(petShopId) {
+    const ps = await this._petShop(petShopId);
+    const usuario = await prisma.petShopUsuario.findFirst({ where: { petShopId }, orderBy: { createdAt: 'asc' }, select: ACESSO_SELECT });
+    const [resumo, ultCupom, ultOferta] = await Promise.all([
+      painel.contagens(petShopId),
+      prisma.cupom.aggregate({ where: { petShopId }, _max: { updatedAt: true } }),
+      prisma.ofertaProduto.aggregate({ where: { petShopId }, _max: { updatedAt: true } }),
+    ]);
+    const acesso = serializarAcesso(usuario);
+    const datas = [ultCupom._max.updatedAt, ultOferta._max.updatedAt, usuario?.ultimoLoginEm].filter(Boolean);
+    return {
+      acesso,
+      atividade: {
+        ...resumo,
+        ultimaAtividadeEm: datas.length ? new Date(Math.max(...datas.map((d) => d.getTime()))) : null,
+      },
+      checklist: painel.montarChecklist(ps, { ...resumo, acessoAtivo: acesso?.status === 'ATIVO' }),
+    };
+  }
+
+  // ── Convite ───────────────────────────────────────────────────────────────
+  // Gera o convite (ou reenvia, se ainda não foi usado). O link sai UMA vez, aqui.
+  async gerarConvite(petShopId, { nome, email }, criadoPor) {
+    const ps = await this._petShop(petShopId);
+    const emailFinal = emailNormalizado(email);
+    const existente = await primeiro(petShopId);
+
+    if (existente?.status === 'ATIVO') throw new AppError('Este pet shop já tem acesso ativo.', 409, 'ACESSO_JA_ATIVO');
+    if (existente?.status === 'BLOQUEADO') throw new AppError('O acesso está bloqueado. Reative antes de enviar novo convite.', 409, 'ACESSO_BLOQUEADO');
+
+    const emUso = await prisma.petShopUsuario.findUnique({ where: { email: emailFinal }, select: { id: true } });
+    if (emUso && emUso.id !== existente?.id) throw new AppError('Este e-mail já é usado por outro pet shop.', 409, 'EMAIL_EM_USO');
+
+    const token = novoToken();
+    const agora = new Date();
+    const dadosConvite = {
+      nome: String(nome).trim(),
+      email: emailFinal,
+      status: 'CONVIDADO',
+      conviteTokenHash: sha256(token),
+      conviteExpiraEm: new Date(agora.getTime() + CONVITE_VALIDADE_MS),
+      conviteEnviadoEm: agora,
+      criadoPor: criadoPor ?? null,
+    };
+
+    const usuario = existente
+      ? await prisma.petShopUsuario.update({ where: { id: existente.id }, data: dadosConvite, select: ACESSO_SELECT })
+      : await prisma.petShopUsuario.create({ data: { petShopId, ...dadosConvite }, select: ACESSO_SELECT });
+
+    const conviteUrl = `${env.petshopPortalUrl}/primeiro-acesso?token=${encodeURIComponent(token)}`;
+
+    // Falha de e-mail não derruba a geração: o admin ainda pode copiar o link.
+    let emailEnviado = true;
+    try {
+      await emailService.sendPetShopConvite(emailFinal, dadosConvite.nome, ps.nome, conviteUrl);
+    } catch (err) {
+      emailEnviado = false;
+      console.error('[PetShopAcesso] Falha ao enviar e-mail de convite:', err.message);
+    }
+
+    return { acesso: serializarAcesso(usuario), conviteUrl, emailEnviado };
+  }
+
+  // Convite ainda não usado: apagar o registro (nada foi aberto). Acesso ATIVO só bloqueia.
+  async revogarConvite(petShopId) {
+    const u = await primeiro(petShopId);
+    if (!u) throw new AppError('Este pet shop não tem convite.', 404);
+    if (u.status !== 'CONVIDADO') throw new AppError('Só dá para revogar um convite ainda não usado. Para acesso ativo, use "Bloquear".', 409);
+    await prisma.petShopUsuario.delete({ where: { id: u.id } });
+    return { ok: true };
+  }
+
+  async alterarStatusAcesso(petShopId, bloqueado) {
+    const u = await primeiro(petShopId);
+    if (!u) throw new AppError('Este pet shop não tem acesso criado.', 404);
+
+    if (bloqueado) {
+      // Bloqueia e invalida convite pendente e sessões abertas.
+      const r = await prisma.$transaction([
+        prisma.petShopUsuario.update({
+          where: { id: u.id },
+          data: { status: 'BLOQUEADO', conviteTokenHash: null, conviteExpiraEm: null },
+          select: ACESSO_SELECT,
+        }),
+        prisma.petShopRefreshToken.updateMany({ where: { usuarioId: u.id, revogadoEm: null }, data: { revogadoEm: new Date() } }),
+      ]);
+      return serializarAcesso(r[0]);
+    }
+
+    if (u.status !== 'BLOQUEADO') throw new AppError('O acesso não está bloqueado.', 409);
+    // Quem já definiu senha volta a ATIVO; quem nunca entrou precisa de um convite novo.
+    const r = await prisma.petShopUsuario.update({
+      where: { id: u.id }, data: { status: u.senhaHash ? 'ATIVO' : 'CONVIDADO' }, select: ACESSO_SELECT,
+    });
+    return serializarAcesso(r);
+  }
+}
+
+module.exports = new PetShopAcessoService();
+module.exports.serializarAcesso = serializarAcesso;
+
+
+
+================================================================
+ARQUIVO: src/controllers/internalPetShopAcessoController.js
+================================================================
+
+// src/controllers/internalPetShopAcessoController.js
+// Chamado só pelo CRM (x-internal-api-key). Não é o portal do pet shop.
+const acesso = require('../services/petshopAcessoService');
+const asyncHandler = require('../utils/asyncHandler');
+const { AppError } = require('../middlewares/errorHandler');
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+class InternalPetShopAcessoController {
+  detalhar = asyncHandler(async (req, res) => {
+    res.status(200).json({ status: 'success', data: await acesso.detalhar(req.params.id) });
+  });
+
+  gerarConvite = asyncHandler(async (req, res) => {
+    const { nome, email, criadoPor } = req.body ?? {};
+    if (!nome || String(nome).trim().length < 2) throw new AppError('Informe o nome do responsável.', 400);
+    if (!email || !EMAIL_RE.test(String(email).trim())) throw new AppError('E-mail inválido.', 400);
+    res.status(201).json({ status: 'success', data: await acesso.gerarConvite(req.params.id, { nome, email }, criadoPor) });
+  });
+
+  revogarConvite = asyncHandler(async (req, res) => {
+    res.status(200).json({ status: 'success', data: await acesso.revogarConvite(req.params.id) });
+  });
+
+  alterarStatusAcesso = asyncHandler(async (req, res) => {
+    if (typeof req.body?.bloqueado !== 'boolean') throw new AppError('Informe "bloqueado" (true/false).', 400);
+    const dados = await acesso.alterarStatusAcesso(req.params.id, req.body.bloqueado);
+    res.status(200).json({ status: 'success', data: { acesso: dados } });
+  });
+}
+
+module.exports = new InternalPetShopAcessoController();
+
+
+
+================================================================
+ARQUIVO: src/controllers/internalController.js
+================================================================
+
+const clubService = require('../services/clubService');
+const ofertaService = require('../services/ofertaService');
+const vinculoClinicaService = require('../services/vinculoClinicaService');
+const petShopRepository = require('../repositories/petShopRepository');
+const asyncHandler = require('../utils/asyncHandler');
+const { AppError } = require('../middlewares/errorHandler');
+const prisma = require('../config/database');
+
+async function buscarPetShopPorCrmId(crmPetshopId) {
+  const petShop = await prisma.petShop.findUnique({
+    where: { crmPetshopId },
+    select: { id: true },
+  });
+  if (!petShop) {
+    throw new AppError('Nenhum PetShop do Bitzy Club vinculado a este CRM.', 404);
+  }
+  return petShop;
+}
+
+class InternalController {
+  // GET /internal/petshops/by-crm/:crmPetshopId/metricas
+  metricasPorCrmPetshopId = asyncHandler(async (req, res) => {
+    const petShop = await buscarPetShopPorCrmId(req.params.crmPetshopId);
+    const metricas = await clubService.metricasPetShop(petShop.id);
+    res.status(200).json({ status: 'success', data: metricas });
+  });
+
+  // GET /internal/petshops/by-crm/:crmPetshopId/cupons-uso
+  usoCuponsPorCrmPetshopId = asyncHandler(async (req, res) => {
+    const petShop = await buscarPetShopPorCrmId(req.params.crmPetshopId);
+    const cupons = await clubService.usoCuponsDoCrm(petShop.id);
+    res.status(200).json({ status: 'success', data: { cupons } });
+  });
+
+  // POST /internal/vinculo-clinica/gerar-codigo
+  gerarCodigoVinculo = asyncHandler(async (req, res) => {
+    const resultado = await vinculoClinicaService.gerarCodigo(req.body);
+    res.status(201).json({ status: 'success', data: resultado });
+  });
+
+  // POST /internal/vinculo-clinica/sincronizar-registro
+  sincronizarRegistroClinico = asyncHandler(async (req, res) => {
+    const { crmPetId, ...dados } = req.body;
+    const registro = await vinculoClinicaService.sincronizarRegistroClinico(crmPetId, dados);
+    res.status(200).json({ status: 'success', data: { registro, sincronizado: !!registro } });
+  });
+
+  // POST /internal/vinculo-clinica/sincronizar-anexo
+  sincronizarAnexo = asyncHandler(async (req, res) => {
+    const anexo = await vinculoClinicaService.sincronizarAnexo(req.body);
+    res.status(200).json({ status: 'success', data: { anexo, sincronizado: !!anexo } });
+  });
+
+  // POST /internal/vinculo-clinica/sincronizar-vacina
+  sincronizarVacina = asyncHandler(async (req, res) => {
+    const { crmPetId, ...dadosVacina } = req.body;
+    const vacina = await vinculoClinicaService.sincronizarVacina(crmPetId, dadosVacina);
+    res.status(200).json({ status: 'success', data: { vacina, sincronizado: !!vacina } });
+  });
+
+  // POST /internal/petshops/by-crm/:crmPetshopId/cupons
+  publicarCupom = asyncHandler(async (req, res) => {
+    const petShop = await buscarPetShopPorCrmId(req.params.crmPetshopId);
+    const { origemCrmCupomId, ...dados } = req.body;
+
+    if (!origemCrmCupomId) {
+      throw new AppError('origemCrmCupomId é obrigatório.', 400);
+    }
+
+    const cupom = await clubService.publicarCupomDoCrm(petShop.id, origemCrmCupomId, dados);
+    res.status(201).json({ status: 'success', data: { cupom } });
+  });
+
+  // ── GESTÃO DE PARCEIROS PELO ADMIN DO CRM ────────────────────────────────
+
+  // POST /internal/petshops/from-crm
+  vincularPetShopDoCrm = asyncHandler(async (req, res) => {
+    const petShop = await clubService.vincularPetShopDoCrm(req.body);
+    res.status(201).json({ status: 'success', data: { petShop } });
+  });
+
+  // POST /internal/petshops/direto
+  criarPetShopDireto = asyncHandler(async (req, res) => {
+    const petShop = await clubService.criarPetShopDireto(req.body);
+    res.status(201).json({ status: 'success', data: { petShop } });
+  });
+
+  // GET /internal/petshops/direto
+  listarPetShopsDiretos = asyncHandler(async (req, res) => {
+    const petShops = await clubService.listarPetShopsDiretos();
+    res.status(200).json({ status: 'success', data: { petShops } });
+  });
+
+  // GET /internal/petshops/:id
+  buscarPetShop = asyncHandler(async (req, res) => {
+    const petShop = await clubService.buscarPetShopAdmin(req.params.id);
+    res.status(200).json({ status: 'success', data: { petShop } });
+  });
+
+  // PATCH /internal/petshops/:id
+  atualizarPetShop = asyncHandler(async (req, res) => {
+    const petShop = await clubService.atualizarPetShopAdmin(req.params.id, req.body);
+    res.status(200).json({ status: 'success', data: { petShop } });
+  });
+
+  // PATCH /internal/petshops/:id/status
+  alterarStatusPetShop = asyncHandler(async (req, res) => {
+    const { ativo } = req.body;
+    if (typeof ativo !== 'boolean') {
+      throw new AppError('ativo (boolean) é obrigatório.', 400);
+    }
+    const petShop = await clubService.alterarStatusPetShop(req.params.id, ativo);
+    res.status(200).json({ status: 'success', data: { petShop } });
+  });
+
+  // GET /internal/petshops/:id/cupons
+  listarCuponsDoPetShop = asyncHandler(async (req, res) => {
+    const cupons = await clubService.listarCuponsAdmin(req.params.id);
+    res.status(200).json({ status: 'success', data: { cupons } });
+  });
+
+  // POST /internal/petshops/:id/cupons/admin
+  criarCupomAdmin = asyncHandler(async (req, res) => {
+    const cupom = await clubService.criarCupomAdmin(req.params.id, req.body);
+    res.status(201).json({ status: 'success', data: { cupom } });
+  });
+
+  // PATCH /internal/cupons/:cupomId
+  atualizarCupomAdmin = asyncHandler(async (req, res) => {
+    const cupom = await clubService.atualizarCupomAdmin(req.params.cupomId, req.body);
+    res.status(200).json({ status: 'success', data: { cupom } });
+  });
+
+  // GET /internal/petshops/:id/ofertas
+  listarOfertasDoPetShop = asyncHandler(async (req, res) => {
+    const ofertas = await ofertaService.listarDoPetShop(req.params.id);
+    res.status(200).json({ status: 'success', data: { ofertas } });
+  });
+
+  // POST /internal/petshops/:id/ofertas
+  criarOferta = asyncHandler(async (req, res) => {
+    const oferta = await ofertaService.criar(req.params.id, req.body);
+    res.status(201).json({ status: 'success', data: { oferta } });
+  });
+
+  // PATCH /internal/ofertas/:ofertaId
+  atualizarOferta = asyncHandler(async (req, res) => {
+    const oferta = await ofertaService.atualizar(req.params.ofertaId, req.body);
+    res.status(200).json({ status: 'success', data: { oferta } });
+  });
+
+  // DELETE /internal/ofertas/:ofertaId
+  removerOferta = asyncHandler(async (req, res) => {
+    await ofertaService.remover(req.params.ofertaId);
+    res.status(204).send();
+  });
+
+  // GET /internal/ofertas/cliques
+  listarCliques = asyncHandler(async (req, res) => {
+    const resultado = await ofertaService.listarCliques(req.query);
+    res.status(200).json({ status: 'success', data: resultado });
+  });
+
+  // POST /internal/ofertas/upload-foto
+  uploadFotoOferta = asyncHandler(async (req, res) => {
+    if (!req.file) {
+      return res.status(400).json({ status: 'fail', message: 'Nenhuma imagem enviada.' });
+    }
+    res.status(200).json({ status: 'success', data: { fotoUrl: req.file.path } });
+  });
+}
+
+module.exports = new InternalController();
+
+
+================================================================
+ARQUIVO: src/app.js
+================================================================
+
+// src/app.js
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const pinoHttp = require('pino-http');
+const { randomUUID } = require('crypto');
+const config = require('./config/env');
+const logger = require('./config/logger');
+const routes = require('./routes');
+const { errorHandler, AppError } = require('./middlewares/errorHandler');
+const { generalLimiter } = require('./middlewares/rateLimiter');
+const prisma = require('./config/database');
+
+const app = express();
+
+// ── Segurança ─────────────────────────────────────────────────────────────────
+app.use(helmet({
+  crossOriginResourcePolicy: { policy: 'cross-origin' },
+}));
+
+// ── CORS ──────────────────────────────────────────────────────────────────────
+const corsOptions = {
+  origin: function (origin, callback) {
+    if (!origin) return callback(null, true);
+    if (config.cors.allowedOrigins.indexOf(origin) !== -1) {
+      callback(null, true);
+    } else {
+      callback(null, false); // ← só isso muda
+    }
+  },
+  credentials: true,
+  optionsSuccessStatus: 200,
+};
+app.use(cors(corsOptions));
+
+// ── Structured logging (substitui Morgan) ─────────────────────────────────────
+app.use(pinoHttp({
+  logger,
+  genReqId: (req) => req.headers['x-request-id'] || randomUUID(),
+  customProps: (req) => ({
+    userId: req.user?.id || null,
+  }),
+  customLogLevel: (req, res, err) => {
+    if (err || res.statusCode >= 500) return 'error';
+    if (res.statusCode >= 400) return 'warn';
+    return 'info';
+  },
+  serializers: {
+    req: (req) => ({
+      id:     req.id,
+      method: req.method,
+      url:    req.url,
+    }),
+    res: (res) => ({
+      statusCode: res.statusCode,
+    }),
+  },
+  autoLogging: {
+    ignore: (req) => req.url === '/api/v1/health',
+  },
+}));
+
+// ── Body parsers ──────────────────────────────────────────────────────────────
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+
+// ── Health check ──────────────────────────────────────────────────────────────
+app.get('/api/v1/health', async (req, res) => {
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    res.status(200).json({ status: 'ok', uptime: process.uptime() });
+  } catch {
+    res.status(503).json({ status: 'error' });
+  }
+});
+
+// ── Rate limiting geral + rotas ───────────────────────────────────────────────
+app.use('/api/v1', generalLimiter, routes);
+
+// ── 404 ───────────────────────────────────────────────────────────────────────
+app.all('*', (req, res, next) => {
+  next(new AppError(`Can't find ${req.originalUrl} on this server!`, 404));
+});
+
+// ── Error handler global ──────────────────────────────────────────────────────
+app.use(errorHandler);
+
+module.exports = app;
+
+
+================================================================
+ARQUIVO: src/server.js
+================================================================
+
+const app = require('./app');
+const config = require('./config/env');
+const prisma = require('./config/database');
+const redis = require('./config/redis'); 
+const cron = require('node-cron');
+const expirarCuponsJob = require('./jobs/expirarCupons');
+const aniversariosJob = require('./jobs/aniversariosJob');
+const clienteSumidoJob  = require('./jobs/clienteSumidoJob');
+const alertasAdocaoJob  = require('./jobs/alertasAdocaoJob');
+
+const startServer = async () => {
+  await prisma.$connect();
+  console.log('✅ Banco de dados conectado');
+
+  await redis.ping(); // <- valida conexão na inicialização
+  console.log('✅ Redis conectado');
+  
+  cron.schedule('*/15 * * * *', expirarCuponsJob);
+  console.log('✅ Job de expiração de cupons agendado');
+
+  // Todo dia às 8h — notifica tutores com pets aniversariantes
+  cron.schedule('0 8 * * *', aniversariosJob, { timezone: 'America/Sao_Paulo' });
+  console.log('✅ Job de aniversários agendado (diário às 8h)');
+
+  // Todo dia às 9h — notifica clientes que sumiram há 30 dias
+  cron.schedule('0 9 * * *', clienteSumidoJob, { timezone: 'America/Sao_Paulo' });
+  console.log('✅ Job de cliente sumido agendado (diário às 9h)');
+
+  // A cada 30 min — avisa quem criou um alerta de adoção quando chega um animal compatível
+  cron.schedule('*/30 * * * *', alertasAdocaoJob);
+  console.log('✅ Job de alertas de adoção agendado (a cada 30 min)');
+
+  const server = app.listen(config.port, () => {
+    console.log(`🚀 Server running on port ${config.port} [${config.nodeEnv}]`);
+  });
+
+  process.on('unhandledRejection', (err) => {
+    console.error('UNHANDLED REJECTION 💥', err.name, err.message);
+    server.close(() => process.exit(1));
+  });
+
+  process.on('SIGTERM', async () => {
+    console.log('👋 SIGTERM — graceful shutdown');
+    await prisma.$disconnect();
+    server.close(() => process.exit(0));
+  });
+
+  process.on('SIGINT', async () => {
+    console.log('👋 SIGINT — graceful shutdown');
+    await prisma.$disconnect();
+    server.close(() => process.exit(0));
+  });
+};
+
+startServer().catch((err) => {
+  console.error('❌ Falha ao iniciar servidor:', err);
+  process.exit(1);
+});
+
+
+================================================================
+ARQUIVO: src/config/env.js
+================================================================
+
+// src/config/env.js  (SUBSTITUI o arquivo atual: só acrescenta o portal do pet shop)
+require('dotenv').config();
+
+const isProd = process.env.NODE_ENV === 'production';
+
+// Em produção, falha cedo se os segredos estiverem ausentes, curtos ou iguais.
+if (isProd) {
+  for (const k of ['JWT_SECRET', 'ONG_JWT_SECRET', 'PETSHOP_JWT_SECRET']) {
+    if (!process.env[k] || process.env[k].length < 32) {
+      throw new Error(`${k} ausente ou curto (mín. 32 caracteres)`);
+    }
+  }
+  const segredos = [process.env.JWT_SECRET, process.env.ONG_JWT_SECRET, process.env.PETSHOP_JWT_SECRET];
+  if (new Set(segredos).size !== segredos.length) {
+    throw new Error('JWT_SECRET, ONG_JWT_SECRET e PETSHOP_JWT_SECRET devem ser diferentes entre si');
+  }
+}
+
+module.exports = {
+  port: process.env.PORT || 3000,
+  nodeEnv: process.env.NODE_ENV || 'development',
+  databaseUrl: process.env.DATABASE_URL,
+  jwt: {
+    secret: process.env.JWT_SECRET || (isProd ? undefined : 'dev-only-secret'),
+    expiresIn: process.env.JWT_EXPIRES_IN || '7d',
+  },
+  ongPortal: {
+    jwtSecret: process.env.ONG_JWT_SECRET,
+    accessTtl: process.env.ONG_ACCESS_TTL || '15m',
+    refreshTtlDias: Number(process.env.ONG_REFRESH_TTL_DIAS || 30),
+    cookieDomain: process.env.ONG_COOKIE_DOMAIN || undefined,
+  },
+  // Portal do pet shop (petshop.bitzy.com.br). Segredo PRÓPRIO: um token de pet shop nunca vale no app, no admin nem no portal da ONG.
+  petshopPortal: {
+    jwtSecret: process.env.PETSHOP_JWT_SECRET,
+    accessTtl: process.env.PETSHOP_ACCESS_TTL || '15m',
+    refreshTtlDias: Number(process.env.PETSHOP_REFRESH_TTL_DIAS || 30),
+    // Produção: .bitzy.com.br (cookie compartilhado entre petshop.bitzy.com.br e a API). Em dev: vazio.
+    cookieDomain: process.env.PETSHOP_COOKIE_DOMAIN || undefined,
+  },
+  cors: {
+    // Se ALLOWED_ORIGINS existir, SUBSTITUI esta lista: inclua app, CRM, portal da ONG E portal do pet shop.
+    allowedOrigins: process.env.ALLOWED_ORIGINS
+      ? process.env.ALLOWED_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean)
+      : ['http://localhost:19006', 'http://localhost:5173', 'http://localhost:5174', 'http://localhost:5175'],
+  },
+  internalApiKey: process.env.INTERNAL_API_KEY || '',
+  ongPortalUrl: (process.env.ONG_PORTAL_URL || 'http://localhost:5174').replace(/\/$/, ''),
+  // Base do portal do pet shop, usada no link do convite e do "esqueci a senha" (sem barra no final).
+  petshopPortalUrl: (process.env.PETSHOP_PORTAL_URL || 'http://localhost:5175').replace(/\/$/, ''),
+};
+
+
+
+================================================================
+ARQUIVO: src/services/emailService.js
+================================================================
+
+// src/services/emailService.js
+const { Resend } = require('resend');
+
+const resend = new Resend(process.env.RESEND_API_KEY);
+
+const FROM_EMAIL = 'Bitzy <noreply@bitzy.pet>';
+
+const emailService = {
+  
+  async sendPasswordResetCode(toEmail, userName, code) {
+    console.log(`📧 Tentando enviar email para: ${toEmail}`);
+
+    const { data, error } = await resend.emails.send({
+      from: FROM_EMAIL,
+      to: toEmail,
+      subject: 'Seu código de redefinição de senha - Bitzy',
+      html: `
+        <!DOCTYPE html>
+        <html lang="pt-BR">
+        <head>
+          <meta charset="UTF-8" />
+          <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+          <title>Redefinição de Senha</title>
+        </head>
+        <body style="margin:0;padding:0;background:#F3F4F6;font-family:'Segoe UI',Arial,sans-serif;">
+          <table width="100%" cellpadding="0" cellspacing="0" style="background:#F3F4F6;padding:40px 0;">
+            <tr>
+              <td align="center">
+                <table width="480" cellpadding="0" cellspacing="0"
+                  style="background:#FFFFFF;border-radius:20px;overflow:hidden;
+                         box-shadow:0 4px 24px rgba(0,0,0,0.08);">
+
+                  <!-- Header -->
+                  <tr>
+                    <td style="background:linear-gradient(135deg,#191970,#2D3A8C);
+                               padding:36px 40px;text-align:center;">
+                      <div style="font-size:48px;margin-bottom:12px;">🐾</div>
+                      <h1 style="margin:0;color:#FFFFFF;font-size:24px;font-weight:700;
+                                 letter-spacing:-0.5px;">Bitzy</h1>
+                      <p style="margin:6px 0 0;color:rgba(255,255,255,0.75);font-size:14px;">
+                        Seu assistente de saúde pet
+                      </p>
+                    </td>
+                  </tr>
+
+                  <!-- Body -->
+                  <tr>
+                    <td style="padding:40px 40px 32px;">
+                      <h2 style="margin:0 0 8px;color:#111827;font-size:22px;font-weight:700;">
+                        Redefinição de senha
+                      </h2>
+                      <p style="margin:0 0 24px;color:#6B7280;font-size:15px;line-height:1.6;">
+                        Olá, <strong style="color:#111827;">${userName}</strong>! 
+                        Use o código abaixo para redefinir sua senha. 
+                        Ele é válido por <strong>15 minutos</strong>.
+                      </p>
+
+                      <!-- Código -->
+                      <div style="background:#F0F4FF;border:2px dashed #C7D2FE;
+                                  border-radius:16px;padding:28px;text-align:center;
+                                  margin-bottom:24px;">
+                        <p style="margin:0 0 8px;color:#6B7280;font-size:13px;
+                                  text-transform:uppercase;letter-spacing:1px;font-weight:600;">
+                          Seu código
+                        </p>
+                        <span style="font-size:44px;font-weight:800;letter-spacing:12px;
+                                     color:#191970;font-family:'Courier New',monospace;">
+                          ${code}
+                        </span>
+                      </div>
+
+                      <p style="margin:0 0 8px;color:#9CA3AF;font-size:13px;line-height:1.6;">
+                        Se você não solicitou a redefinição de senha, ignore este email. 
+                        Sua senha permanece a mesma.
+                      </p>
+                    </td>
+                  </tr>
+
+                  <!-- Footer -->
+                  <tr>
+                    <td style="background:#F9FAFB;padding:20px 40px;
+                               border-top:1px solid #E5E7EB;text-align:center;">
+                      <p style="margin:0;color:#9CA3AF;font-size:12px;">
+                        © ${new Date().getFullYear()} Bitzy — Todos os direitos reservados
+                      </p>
+                    </td>
+                  </tr>
+
+                </table>
+              </td>
+            </tr>
+          </table>
+        </body>
+        </html>
+      `,
+    });
+
+    if (error) {
+      console.error('❌ Resend error:', JSON.stringify(error));
+      throw new Error(error.message);
+    }
+
+    console.log('✅ Email enviado com sucesso. ID:', data?.id);
+  },
+
+  async sendOngConvite(toEmail, nomeResponsavel, nomeOng, link) {
+    const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const { data, error } = await resend.emails.send({
+      from: FROM_EMAIL,
+      to: toEmail,
+      subject: `Seu acesso ao portal das ONGs do Bitzy - ${nomeOng}`,
+      html: `
+        <!DOCTYPE html>
+        <html lang="pt-BR">
+        <head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0"/></head>
+        <body style="margin:0;padding:0;background:#F3F4F6;font-family:'Segoe UI',Arial,sans-serif;">
+          <table width="100%" cellpadding="0" cellspacing="0" style="background:#F3F4F6;padding:40px 0;">
+            <tr><td align="center">
+              <table width="480" cellpadding="0" cellspacing="0" style="background:#FFFFFF;border-radius:20px;overflow:hidden;box-shadow:0 4px 24px rgba(0,0,0,0.08);">
+                <tr><td style="background:linear-gradient(135deg,#191970,#2D3A8C);padding:32px 40px;text-align:center;">
+                  <div style="font-size:44px;margin-bottom:8px;">🐾</div>
+                  <h1 style="margin:0;color:#FFFFFF;font-size:22px;font-weight:700;">Portal das ONGs Bitzy</h1>
+                </td></tr>
+                <tr><td style="padding:36px 40px 28px;">
+                  <h2 style="margin:0 0 8px;color:#111827;font-size:20px;">Olá, ${esc(nomeResponsavel)}!</h2>
+                  <p style="margin:0 0 20px;color:#6B7280;font-size:15px;line-height:1.6;">
+                    A equipe do Bitzy liberou o acesso de <strong style="color:#111827;">${esc(nomeOng)}</strong>
+                    ao portal, onde você cadastra os animais, acompanha os interessados e recebe pedidos de ajuda.
+                  </p>
+                  <p style="margin:0 0 24px;color:#6B7280;font-size:15px;line-height:1.6;">
+                    Crie sua senha pelo botão abaixo. O link vale por <strong>7 dias</strong> e só pode ser usado uma vez.
+                  </p>
+                  <p style="text-align:center;margin:0 0 24px;">
+                    <a href="${esc(link)}" style="display:inline-block;background:#191970;color:#FFFFFF;text-decoration:none;font-weight:700;padding:14px 28px;border-radius:12px;">Criar minha senha</a>
+                  </p>
+                  <p style="margin:0;color:#9CA3AF;font-size:13px;line-height:1.6;">
+                    Se o botão não abrir, copie e cole este endereço no navegador:<br/>
+                    <span style="word-break:break-all;">${esc(link)}</span><br/><br/>
+                    Não esperava este e-mail? Pode ignorá-lo: sem a criação da senha, nada é ativado.
+                  </p>
+                </td></tr>
+                <tr><td style="background:#F9FAFB;padding:18px 40px;border-top:1px solid #E5E7EB;text-align:center;">
+                  <p style="margin:0;color:#9CA3AF;font-size:12px;">© ${new Date().getFullYear()} Bitzy — Todos os direitos reservados</p>
+                </td></tr>
+              </table>
+            </td></tr>
+          </table>
+        </body>
+        </html>
+      `,
+    });
+
+    if (error) {
+      console.error('❌ Resend error (convite ONG):', JSON.stringify(error));
+      throw new Error(error.message);
+    }
+    console.log('✅ Convite de ONG enviado. ID:', data?.id);
+  },
+
+  async sendOngResetSenha(toEmail, nome, link) {
+    const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const { data, error } = await resend.emails.send({
+      from: FROM_EMAIL,
+      to: toEmail,
+      subject: 'Redefinir sua senha - Portal das ONGs Bitzy',
+      html: `
+        <!DOCTYPE html>
+        <html lang="pt-BR">
+        <head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0"/></head>
+        <body style="margin:0;padding:0;background:#F3F4F6;font-family:'Segoe UI',Arial,sans-serif;">
+          <table width="100%" cellpadding="0" cellspacing="0" style="background:#F3F4F6;padding:40px 0;">
+            <tr><td align="center">
+              <table width="480" cellpadding="0" cellspacing="0" style="background:#FFFFFF;border-radius:20px;overflow:hidden;box-shadow:0 4px 24px rgba(0,0,0,0.08);">
+                <tr><td style="background:linear-gradient(135deg,#191970,#2D3A8C);padding:28px 40px;text-align:center;">
+                  <h1 style="margin:0;color:#FFFFFF;font-size:20px;font-weight:700;">Portal das ONGs Bitzy</h1>
+                </td></tr>
+                <tr><td style="padding:32px 40px 28px;">
+                  <h2 style="margin:0 0 8px;color:#111827;font-size:19px;">Olá, ${esc(nome)}!</h2>
+                  <p style="margin:0 0 24px;color:#6B7280;font-size:15px;line-height:1.6;">
+                    Recebemos um pedido para redefinir a senha do seu acesso. O link vale por <strong>1 hora</strong> e só pode ser usado uma vez.
+                  </p>
+                  <p style="text-align:center;margin:0 0 24px;">
+                    <a href="${esc(link)}" style="display:inline-block;background:#191970;color:#FFFFFF;text-decoration:none;font-weight:700;padding:14px 28px;border-radius:12px;">Criar nova senha</a>
+                  </p>
+                  <p style="margin:0;color:#9CA3AF;font-size:13px;line-height:1.6;">
+                    Se o botão não abrir, copie e cole este endereço no navegador:<br/>
+                    <span style="word-break:break-all;">${esc(link)}</span><br/><br/>
+                    Não foi você? Ignore este e-mail: sua senha continua a mesma.
+                  </p>
+                </td></tr>
+              </table>
+            </td></tr>
+          </table>
+        </body>
+        </html>
+      `,
+    });
+
+    if (error) {
+      console.error('❌ Resend error (reset ONG):', JSON.stringify(error));
+      throw new Error(error.message);
+    }
+  },
+
+  async sendPetShopConvite(toEmail, nomeResponsavel, nomePetShop, link) {
+    const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const { data, error } = await resend.emails.send({
+      from: FROM_EMAIL,
+      to: toEmail,
+      subject: `Seu acesso ao portal do pet shop no Bitzy - ${nomePetShop}`,
+      html: `
+        <!DOCTYPE html>
+        <html lang="pt-BR">
+        <head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0"/></head>
+        <body style="margin:0;padding:0;background:#F3F4F6;font-family:'Segoe UI',Arial,sans-serif;">
+          <table width="100%" cellpadding="0" cellspacing="0" style="background:#F3F4F6;padding:40px 0;">
+            <tr><td align="center">
+              <table width="480" cellpadding="0" cellspacing="0" style="background:#FFFFFF;border-radius:20px;overflow:hidden;box-shadow:0 4px 24px rgba(0,0,0,0.08);">
+                <tr><td style="background:linear-gradient(135deg,#191970,#2D3A8C);padding:32px 40px;text-align:center;">
+                  <div style="font-size:44px;margin-bottom:8px;">🐾</div>
+                  <h1 style="margin:0;color:#FFFFFF;font-size:22px;font-weight:700;">Portal do Pet Shop Bitzy</h1>
+                </td></tr>
+                <tr><td style="padding:36px 40px 28px;">
+                  <h2 style="margin:0 0 8px;color:#111827;font-size:20px;">Olá, ${esc(nomeResponsavel)}!</h2>
+                  <p style="margin:0 0 20px;color:#6B7280;font-size:15px;line-height:1.6;">
+                    A equipe do Bitzy liberou o acesso de <strong style="color:#111827;">${esc(nomePetShop)}</strong>
+                    ao portal, onde você cria cupons e ofertas, atualiza o perfil da loja e acompanha os resultados no app.
+                  </p>
+                  <p style="margin:0 0 24px;color:#6B7280;font-size:15px;line-height:1.6;">
+                    Crie sua senha pelo botão abaixo. O link vale por <strong>7 dias</strong> e só pode ser usado uma vez.
+                  </p>
+                  <p style="text-align:center;margin:0 0 24px;">
+                    <a href="${esc(link)}" style="display:inline-block;background:#191970;color:#FFFFFF;text-decoration:none;font-weight:700;padding:14px 28px;border-radius:12px;">Criar minha senha</a>
+                  </p>
+                  <p style="margin:0;color:#9CA3AF;font-size:13px;line-height:1.6;">
+                    Se o botão não abrir, copie e cole este endereço no navegador:<br/>
+                    <span style="word-break:break-all;">${esc(link)}</span><br/><br/>
+                    Não esperava este e-mail? Pode ignorá-lo: sem a criação da senha, nada é ativado.
+                  </p>
+                </td></tr>
+                <tr><td style="background:#F9FAFB;padding:18px 40px;border-top:1px solid #E5E7EB;text-align:center;">
+                  <p style="margin:0;color:#9CA3AF;font-size:12px;">© ${new Date().getFullYear()} Bitzy — Todos os direitos reservados</p>
+                </td></tr>
+              </table>
+            </td></tr>
+          </table>
+        </body>
+        </html>
+      `,
+    });
+
+    if (error) {
+      console.error('❌ Resend error (convite pet shop):', JSON.stringify(error));
+      throw new Error(error.message);
+    }
+    console.log('✅ Convite de pet shop enviado. ID:', data?.id);
+  },
+
+  async sendPetShopResetSenha(toEmail, nome, link) {
+    const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const { error } = await resend.emails.send({
+      from: FROM_EMAIL,
+      to: toEmail,
+      subject: 'Redefinir sua senha - Portal do Pet Shop Bitzy',
+      html: `
+        <!DOCTYPE html>
+        <html lang="pt-BR">
+        <head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0"/></head>
+        <body style="margin:0;padding:0;background:#F3F4F6;font-family:'Segoe UI',Arial,sans-serif;">
+          <table width="100%" cellpadding="0" cellspacing="0" style="background:#F3F4F6;padding:40px 0;">
+            <tr><td align="center">
+              <table width="480" cellpadding="0" cellspacing="0" style="background:#FFFFFF;border-radius:20px;overflow:hidden;box-shadow:0 4px 24px rgba(0,0,0,0.08);">
+                <tr><td style="background:linear-gradient(135deg,#191970,#2D3A8C);padding:28px 40px;text-align:center;">
+                  <h1 style="margin:0;color:#FFFFFF;font-size:20px;font-weight:700;">Portal do Pet Shop Bitzy</h1>
+                </td></tr>
+                <tr><td style="padding:32px 40px 28px;">
+                  <h2 style="margin:0 0 8px;color:#111827;font-size:19px;">Olá, ${esc(nome)}!</h2>
+                  <p style="margin:0 0 24px;color:#6B7280;font-size:15px;line-height:1.6;">
+                    Recebemos um pedido para redefinir a senha do seu acesso. O link vale por <strong>1 hora</strong> e só pode ser usado uma vez.
+                  </p>
+                  <p style="text-align:center;margin:0 0 24px;">
+                    <a href="${esc(link)}" style="display:inline-block;background:#191970;color:#FFFFFF;text-decoration:none;font-weight:700;padding:14px 28px;border-radius:12px;">Criar nova senha</a>
+                  </p>
+                  <p style="margin:0;color:#9CA3AF;font-size:13px;line-height:1.6;">
+                    Se o botão não abrir, copie e cole este endereço no navegador:<br/>
+                    <span style="word-break:break-all;">${esc(link)}</span><br/><br/>
+                    Não foi você? Ignore este e-mail: sua senha continua a mesma.
+                  </p>
+                </td></tr>
+              </table>
+            </td></tr>
+          </table>
+        </body>
+        </html>
+      `,
+    });
+
+    if (error) {
+      console.error('❌ Resend error (reset pet shop):', JSON.stringify(error));
+      throw new Error(error.message);
+    }
+  },
+
+  
+};
+
+module.exports = emailService;
+
+
+================================================================
+ARQUIVO: src/middlewares/rateLimiter.js
+================================================================
+
+// src/middlewares/rateLimiter.js
+const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
+
+const msg = (minutos) => ({
+  status: 'error',
+  message: `Muitas requisições. Tente novamente em ${minutos} minuto${minutos > 1 ? 's' : ''}.`,
+});
+
+exports.authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: msg(15),
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+exports.registerLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 5,
+  message: msg(60),
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+exports.aiLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 10,
+  message: {
+    status: 'error',
+    message: 'Limite de consultas à IA atingido. Tente novamente em 1 hora.',
+  },
+  keyGenerator: (req) => {
+    if (req.user?.id) return `user:${req.user.id}`;
+    return ipKeyGenerator(req); // helper oficial — trata IPv6 corretamente
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+exports.uploadLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 30,
+  message: msg(60),
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+exports.generalLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 100,
+  message: msg(1),
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+exports.portalAuthLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: msg(15),
+  keyGenerator: (req) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    return `${ipKeyGenerator(req.ip)}|${email}`;
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+// Upload de imagens do portal: 200/hora POR PET SHOP (o uploadLimiter atual é 30/h por IP: pouco para cadastrar ofertas).
+exports.petshopUploadLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 200,
+  message: msg(60),
+  keyGenerator: (req) => (req.petshop?.petShopId ? `ps:${req.petshop.petShopId}` : ipKeyGenerator(req.ip)),
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+
+================================================================
+ARQUIVO: src/services/notificationService.js
+================================================================
+
+// src/services/notificationService.js
+//
+// Responsabilidades:
+//   1. CRUD de notificações (lidas, contagem, delete)
+//   2. Criação + envio de push em uma só chamada (notificar)
+//
+// Uso nos outros services:
+//   const notificationService = require('./notificationService');
+//   await notificationService.notificar(userId, {
+//     titulo: 'Análise concluída',
+//     mensagem: 'Veja o resultado do check-up do Rex.',
+//     tipo: 'ANALISE',
+//     pathKey: '/analise/historico/abc123',
+//   });
+
+const prisma = require('../config/database');
+const notificationRepository = require('../repositories/notificationRepository');
+const { enviarPush } = require('./pushService');
+
+// Categoria -> campo de preferência no User.
+// 'IMPORTANTE' (ou null) não tem campo: só respeita o toggle geral.
+const CAMPO_POR_CATEGORIA = {
+  PET: 'pushPet',
+  ADOCAO: 'pushAdocao',
+  CLUBE: 'pushClube',
+  NOVIDADES: 'pushNovidades',
+};
+
+function inferirCategoria({ categoria, pathKey, tipo }) {
+  if (categoria) return categoria;
+  const p = pathKey || '';
+  if (p.startsWith('/adocao')) return 'ADOCAO';
+  if (p.startsWith('/clube') || p.startsWith('/ofertas')) return 'CLUBE';
+  if (p.startsWith('/news')) return 'NOVIDADES';
+  if (
+    p.startsWith('/pets') ||
+    p.startsWith('/analise') ||
+    p.startsWith('/vaccines') ||
+    p.startsWith('/tips')
+  ) {
+    return 'PET';
+  }
+  if (['DICA', 'ANALISE', 'SAUDE'].includes(tipo)) return 'PET';
+  return null;
+}
+
+class NotificationService {
+
+  // ── CRUD ──────────────────────────────────────────────────
+
+  async listar(userId) {
+    return await notificationRepository.findByUser(userId);
+  }
+
+  async contarNaoLidas(userId) {
+    return await notificationRepository.countNaoLidas(userId);
+  }
+
+  async marcarLida(id, userId) {
+    const result = await notificationRepository.marcarLida(id, userId);
+    if (result.count === 0) {
+      const { AppError } = require('../middlewares/errorHandler');
+      throw new AppError('Notificação não encontrada', 404);
+    }
+  }
+
+  async marcarTodasLidas(userId) {
+    await notificationRepository.marcarTodasLidas(userId);
+  }
+
+  async deletar(id, userId) {
+    const result = await notificationRepository.deletar(id, userId);
+    if (result.count === 0) {
+      const { AppError } = require('../middlewares/errorHandler');
+      throw new AppError('Notificação não encontrada', 404);
+    }
+  }
+
+  // ── NOTIFICAR (criar + push) ───────────────────────────────
+  //
+  // Método central — use este em todos os outros services.
+  // Nunca lança exceção: falhas de push não devem quebrar o fluxo principal.
+
+  async notificar(userId, { titulo, mensagem, tipo, pathKey = null, categoria = null }) {
+    try {
+      // 1. Persiste no banco (o sininho registra tudo, independente das preferências de push)
+      const notificacao = await notificationRepository.create({
+        userId,
+        titulo,
+        mensagem,
+        tipo,
+        pathKey,
+      });
+
+      // 2. Busca pushToken e preferências do usuário
+      const user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: {
+          pushToken: true,
+          notificacoesAtivas: true,
+          pushPet: true,
+          pushAdocao: true,
+          pushClube: true,
+          pushNovidades: true,
+        },
+      });
+
+      // 3. Só o push do celular respeita toggle geral + categoria
+      const campo = CAMPO_POR_CATEGORIA[inferirCategoria({ categoria, pathKey, tipo })];
+      const categoriaPermite = !campo || user?.[campo] !== false;
+
+      if (user?.pushToken && user.notificacoesAtivas && categoriaPermite) {
+        // Sem await: o push é best-effort e não deve atrasar a resposta da API.
+        enviarPush(user.pushToken, titulo, mensagem, { pathKey });
+      }
+
+      return notificacao;
+    } catch (err) {
+      // Log mas não propaga — notificação nunca deve quebrar a feature principal
+      console.error('[NotificationService] Erro ao notificar userId', userId, ':', err.message);
+    }
+  }
+
+  // ── HELPERS SEMÂNTICOS ────────────────────────────────────
+  // Atalhos para os tipos mais comuns — chame estes nos outros services.
+
+  async notificarAnalise(userId, { titulo, mensagem, pathKey }) {
+    return this.notificar(userId, { titulo, mensagem, tipo: 'ANALISE', pathKey });
+  }
+
+  async notificarDica(userId, { titulo, mensagem, pathKey }) {
+    return this.notificar(userId, { titulo, mensagem, tipo: 'DICA', pathKey });
+  }
+
+  async notificarSaude(userId, { titulo, mensagem, pathKey }) {
+    return this.notificar(userId, { titulo, mensagem, tipo: 'SAUDE', pathKey });
+  }
+
+  async notificarLembrete(userId, { titulo, mensagem, pathKey }) {
+    return this.notificar(userId, { titulo, mensagem, tipo: 'LEMBRETE', pathKey });
+  }
+
+  async notificarSistema(userId, { titulo, mensagem, pathKey }) {
+    return this.notificar(userId, { titulo, mensagem, tipo: 'SISTEMA', pathKey });
+  }
+}
+
+module.exports = new NotificationService();
+
+
+================================================================
+ARQUIVO: src/controllers/notificationController.js
+================================================================
+
+// src/controllers/notificationController.js
+const notificationService = require('../services/notificationService');
+const asyncHandler = require('../utils/asyncHandler');
+
+class NotificationController {
+
+  // GET /notificacoes
+  listar = asyncHandler(async (req, res) => {
+    const notificacoes = await notificationService.listar(req.user.id);
+    res.status(200).json({ status: 'success', data: { notificacoes } });
+  });
+
+  // GET /notificacoes/nao-lidas/count
+  contarNaoLidas = asyncHandler(async (req, res) => {
+    const count = await notificationService.contarNaoLidas(req.user.id);
+    res.status(200).json({ status: 'success', data: { count } });
+  });
+
+  // PATCH /notificacoes/:id/lida
+  marcarLida = asyncHandler(async (req, res) => {
+    await notificationService.marcarLida(req.params.id, req.user.id);
+    res.status(200).json({ status: 'success', message: 'Notificação marcada como lida' });
+  });
+
+  // PATCH /notificacoes/todas-lidas
+  marcarTodasLidas = asyncHandler(async (req, res) => {
+    await notificationService.marcarTodasLidas(req.user.id);
+    res.status(200).json({ status: 'success', message: 'Todas as notificações marcadas como lidas' });
+  });
+
+  // DELETE /notificacoes/:id
+  deletar = asyncHandler(async (req, res) => {
+    await notificationService.deletar(req.params.id, req.user.id);
+    res.status(200).json({ status: 'success', message: 'Notificação removida' });
+  });
+}
+
+module.exports = new NotificationController();
+
+
+================================================================
+ARQUIVO: src/repositories/notificationRepository.js
+================================================================
+
+// src/repositories/notificationRepository.js
+const prisma = require('../config/database');
+
+class NotificationRepository {
+  // Lista todas as notificações do usuário, mais recentes primeiro
+  async findByUser(userId) {
+    return await prisma.notificacao.findMany({
+      where: { userId },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  // Contagem de não lidas (usa o índice [userId, lida] do schema)
+  async countNaoLidas(userId) {
+    return await prisma.notificacao.count({
+      where: { userId, lida: false },
+    });
+  }
+
+  // Cria uma notificação no banco
+  async create({ userId, titulo, mensagem, tipo, pathKey = null }) {
+    return await prisma.notificacao.create({
+      data: { userId, titulo, mensagem, tipo, pathKey },
+    });
+  }
+
+  // Marca uma notificação como lida
+  async marcarLida(id, userId) {
+    // O userId garante que o usuário só pode marcar as próprias notificações
+    return await prisma.notificacao.updateMany({
+      where: { id, userId },
+      data: { lida: true, lidaEm: new Date() },
+    });
+  }
+
+  // Marca todas as não lidas do usuário como lidas
+  async marcarTodasLidas(userId) {
+    return await prisma.notificacao.updateMany({
+      where: { userId, lida: false },
+      data: { lida: true, lidaEm: new Date() },
+    });
+  }
+
+  // Deleta uma notificação (somente do próprio usuário)
+  async deletar(id, userId) {
+    return await prisma.notificacao.deleteMany({
+      where: { id, userId },
+    });
+  }
+}
+
+module.exports = new NotificationRepository();
+
+
+================================================================
+ARQUIVO: src/services/pushService.js
+================================================================
+
+// src/services/pushService.js
+//
+// Envio de push notifications via Expo Push API.
+// Nunca lança exceção: push é best-effort e não pode quebrar o fluxo principal.
+//
+//  - enviarPush(token, titulo, mensagem, data)  -> 1 destinatário
+//  - enviarPushLote([{ pushToken, titulo, mensagem, data }]) -> vários (até 100 por requisição)
+//
+// Requer Node 18+ (fetch nativo).
+
+const prisma = require('../config/database');
+
+const EXPO_PUSH_URL = process.env.EXPO_PUSH_URL || 'https://exp.host/--/api/v2/push/send';
+const TIMEOUT_MS = Number(process.env.PUSH_TIMEOUT_MS) || 8000;
+const LOTE_MAX = 100; // limite da Expo por requisição
+const TOKEN_REGEX = /^Expo(nent)?PushToken\[[^\]\s]+\]$/;
+
+const esperar = (ms) => new Promise((r) => setTimeout(r, ms));
+const mascarar = (token) => `…${String(token).slice(-7)}`;
+
+/** POST na Expo com timeout e 1 nova tentativa em falha de rede, 429 ou 5xx. */
+async function postar(mensagens) {
+  const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
+  if (process.env.EXPO_ACCESS_TOKEN) headers.Authorization = `Bearer ${process.env.EXPO_ACCESS_TOKEN}`;
+
+  for (let tentativa = 1; tentativa <= 2; tentativa += 1) {
+    const controle = new AbortController();
+    const timer = setTimeout(() => controle.abort(), TIMEOUT_MS);
+    try {
+      const res = await fetch(EXPO_PUSH_URL, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(mensagens), // sempre array: a resposta vem sempre como lista de tickets
+        signal: controle.signal,
+      });
+      const json = await res.json().catch(() => null);
+
+      if (res.ok && Array.isArray(json?.data)) return { tickets: json.data };
+
+      // A Expo recusou o pedido inteiro (ex.: 400/403/429): vem em "errors", não em "data".
+      const erroReq = json?.errors?.[0];
+      const motivo = erroReq ? `${erroReq.code}: ${erroReq.message}` : `HTTP ${res.status}`;
+      if ((res.status === 429 || res.status >= 500) && tentativa < 2) {
+        await esperar(1000);
+        continue;
+      }
+      return { erro: motivo };
+    } catch (err) {
+      const motivo = err.name === 'AbortError' ? `timeout (${TIMEOUT_MS}ms)` : err.message;
+      if (tentativa < 2) {
+        await esperar(1000);
+        continue;
+      }
+      return { erro: motivo };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return { erro: 'desconhecido' };
+}
+
+/** Tokens que a Expo diz não existirem mais (app desinstalado etc.) saem do banco. */
+async function removerTokensMortos(tokens) {
+  if (tokens.length === 0) return 0;
+  try {
+    const r = await prisma.user.updateMany({
+      where: { pushToken: { in: tokens } },
+      data: { pushToken: null },
+    });
+    return r.count;
+  } catch (err) {
+    console.warn('[Push] Não foi possível limpar tokens inválidos:', err.message);
+    return 0;
+  }
+}
+
+/**
+ * Envia várias notificações. Descarta tokens com formato inválido, remove duplicados exatos
+ * (mesmo token + mesmo conteúdo) e divide em requisições de até 100.
+ *
+ * @returns {Promise<{ enviados: number, falhas: Array, invalidos: number, duplicados: number, removidos: number }>}
+ */
+async function enviarPushLote(itens) {
+  const resultado = { enviados: 0, falhas: [], invalidos: 0, duplicados: 0, removidos: 0 };
+
+  try {
+    const vistos = new Set();
+    const mensagens = [];
+
+    for (const item of itens ?? []) {
+      const { pushToken, titulo, mensagem, data = {} } = item ?? {};
+      if (!pushToken || !TOKEN_REGEX.test(pushToken)) {
+        resultado.invalidos += 1;
+        continue;
+      }
+      const chave = `${pushToken}|${titulo}|${mensagem}|${JSON.stringify(data)}`;
+      if (vistos.has(chave)) {
+        resultado.duplicados += 1;
+        continue;
+      }
+      vistos.add(chave);
+      mensagens.push({
+        to: pushToken,
+        title: titulo,
+        body: mensagem,
+        data,
+        sound: 'default',
+        channelId: 'default', // Android
+        priority: 'high',
+      });
+    }
+
+    const mortos = [];
+
+    for (let i = 0; i < mensagens.length; i += LOTE_MAX) {
+      const parte = mensagens.slice(i, i + LOTE_MAX);
+      const resp = await postar(parte);
+
+      if (resp.erro) {
+        parte.forEach((m) => resultado.falhas.push({ token: mascarar(m.to), erro: resp.erro }));
+        continue;
+      }
+
+      parte.forEach((m, idx) => {
+        const ticket = resp.tickets[idx];
+        if (ticket?.status === 'ok') {
+          resultado.enviados += 1;
+          return;
+        }
+        const codigo = ticket?.details?.error;
+        if (codigo === 'DeviceNotRegistered') mortos.push(m.to);
+        resultado.falhas.push({
+          token: mascarar(m.to),
+          erro: ticket?.message ?? 'sem resposta da Expo',
+          codigo,
+        });
+      });
+    }
+
+    resultado.removidos = await removerTokensMortos(mortos);
+
+    if (resultado.enviados > 0 || resultado.falhas.length > 0) {
+      console.log(
+        `[Push] ${resultado.enviados} aceito(s) pela Expo, ${resultado.falhas.length} falha(s)` +
+          (resultado.removidos ? `, ${resultado.removidos} token(s) removido(s)` : ''),
+      );
+    }
+    resultado.falhas.slice(0, 5).forEach((f) =>
+      console.warn('[Push] Falha:', f.token, '|', f.codigo ?? '-', '|', f.erro),
+    );
+  } catch (err) {
+    console.warn('[Push] Erro inesperado no envio:', err.message);
+  }
+
+  return resultado;
+}
+
+/**
+ * Envia uma notificação para um único token.
+ * Mesma assinatura de antes; agora devolve { ok, motivo? } em vez de undefined.
+ */
+async function enviarPush(pushToken, titulo, mensagem, data = {}) {
+  if (!pushToken) return { ok: false, motivo: 'sem_token' };
+  if (!TOKEN_REGEX.test(pushToken)) {
+    console.warn('[Push] Token com formato inesperado:', mascarar(pushToken));
+    return { ok: false, motivo: 'token_invalido' };
+  }
+  const r = await enviarPushLote([{ pushToken, titulo, mensagem, data }]);
+  if (r.enviados === 1) return { ok: true };
+  return { ok: false, motivo: r.falhas[0]?.codigo ?? r.falhas[0]?.erro ?? 'falha' };
+}
+
+module.exports = { enviarPush, enviarPushLote };
+
+
+================================================================
+ARQUIVO: src/routes/notificationRoutes.js
+================================================================
+
+// src/routes/notificationRoutes.js
+const express = require('express');
+const notificationController = require('../controllers/notificationController');
+const authMiddleware = require('../middlewares/auth');
+
+const router = express.Router();
+
+// Todas as rotas exigem autenticação
+router.use(authMiddleware);
+
+// ATENÇÃO: a rota estática /todas-lidas deve vir ANTES de /:id
+// para o Express não interpretar "todas-lidas" como um parâmetro de id.
+
+router.get('/', notificationController.listar);
+router.get('/nao-lidas/count', notificationController.contarNaoLidas);
+router.patch('/todas-lidas', notificationController.marcarTodasLidas);
+router.patch('/:id/lida', notificationController.marcarLida);
+router.delete('/:id', notificationController.deletar);
+
+module.exports = router;
+
+
+================================================================
+ARQUIVO: src/routes/petRoutes.js
+================================================================
+
+// src/routes/petRoutes.js
+const express = require('express');
+const petController = require('../controllers/petController');
+const authMiddleware = require('../middlewares/auth');
+const uploadController = require('../controllers/uploadPetController');
+const { uploadPetPhoto } = require('../middlewares/upload');
+
+const router = express.Router();
+
+router.use(authMiddleware);
+
+router.post('/', petController.create);
+router.get('/', petController.listAll);
+
+// --- ROTAS ESTÁTICAS DE VACINAS E DOSES (devem vir ANTES de /:id) ---
+router.delete('/vaccines/:vaccineId/doses/:doseId', petController.deleteDose);
+router.delete('/vaccines/:id', petController.deleteVaccine);
+router.post('/vaccines/:id/doses', petController.addDose);
+// ---------------------------------------------------------------------
+
+router.post('/:id/foto', uploadPetPhoto, uploadController.uploadPetPhoto);
+router.get('/:id/vaccines', petController.getVaccines);
+router.post('/:id/vaccines', petController.addVaccine);
+router.get('/:id/registros-clinicos', petController.getRegistrosClinicos);
+router.get('/:id/vinculo-clinica', petController.getVinculoClinica);
+router.delete('/:id/vinculo-clinica', petController.desvincularClinica);
+
+// --- ROTAS GENÉRICAS DE PET (devem vir POR ÚLTIMO) ---
+router.get('/:id', petController.show);
+router.patch('/:id', petController.update);
+router.delete('/:id', petController.delete);
+
+module.exports = router;
+
+
+================================================================
+ARQUIVO: src/repositories/petRepository.js
+================================================================
+
+const prisma = require('../config/database');
+const BaseRepository = require('./baseRepository');
+
+class PetRepository extends BaseRepository {
+  constructor() {
+    // Passa o nome do model 'pet' para o BaseRepository
+    super('pet');
+  }
+
+  /**
+   * Busca todos os pets vinculados a um usuário específico
+   */
+  async findByUserId(userId) {
+    return await prisma.pet.findMany({
+      where: { userId },
+      orderBy: { createdAt: 'desc' }
+    });
+  }
+
+  /**
+   * Busca um pet específico garantindo que ele pertença ao usuário logado
+   * Útil para operações de Show, Update e Delete com segurança.
+   */
+  async findByIdAndUser(id, userId) {
+    return await prisma.pet.findFirst({
+      where: {
+        id: id,
+        userId: userId
+      }
+    });
+  }
+
+  async findVaccinesByPetId(petId) {
+  return await prisma.vacina.findMany({
+    where: { petId },
+    include: {
+      doses: {
+        orderBy: { dataAplicada: 'desc' } // Doses mais recentes primeiro
+      }
+    },
+    orderBy: { createdAt: 'desc' }
+  });
+}
+
+async findAniversariantes() {
+    return await prisma.$queryRaw`
+      SELECT
+        p.id,
+        p.nome,
+        p."userId",
+        p."dataNascimento",
+        p.especie,
+        (EXTRACT(YEAR FROM h.d) - EXTRACT(YEAR FROM n.d))::int AS anos
+      FROM pets p
+      CROSS JOIN (SELECT (NOW() AT TIME ZONE 'America/Sao_Paulo')::date AS d) h
+      CROSS JOIN LATERAL (
+        SELECT ((p."dataNascimento" AT TIME ZONE 'UTC') AT TIME ZONE 'America/Sao_Paulo')::date AS d
+      ) n
+      WHERE
+        p."dataNascimento" IS NOT NULL
+        AND EXTRACT(MONTH FROM n.d) = EXTRACT(MONTH FROM h.d)
+        AND EXTRACT(DAY   FROM n.d) = EXTRACT(DAY   FROM h.d)
+        AND EXTRACT(YEAR  FROM n.d) < EXTRACT(YEAR FROM h.d)
+    `;
+  }
+  async findRegistrosClinicosByPetId(petId) {
+    return await prisma.registroClinicoApp.findMany({
+      where: { petId },
+      include: { anexos: true },
+      orderBy: { data: 'desc' },
+    });
+  }
+}
+
+
+module.exports = new PetRepository();
+
+
+================================================================
+ARQUIVO: src/jobs/aniversariosJob.js
+================================================================
+
+// src/jobs/aniversariosJob.js
+//
+// Roda uma vez por dia às 8h (agendado no server.js).
+// Busca todos os pets que fazem aniversário hoje e notifica o tutor.
+
+const petRepository = require('../repositories/petRepository');
+const notificationService = require('../services/notificationService');
+
+const aniversariosJob = async () => {
+  console.log('🎂 [AniversariosJob] Verificando aniversários do dia...');
+
+  try {
+    const aniversariantes = await petRepository.findAniversariantes();
+
+    if (aniversariantes.length === 0) {
+      console.log('🎂 [AniversariosJob] Nenhum aniversário hoje.');
+      return;
+    }
+
+    for (const pet of aniversariantes) {
+      try {
+        const anos = pet.anos;
+        const especie = pet.especie === 'GATO' ? '🐱' : '🐶';
+
+        const titulo = `Feliz aniversário, ${pet.nome}! ${especie}🎂`;
+
+        const mensagem = anos > 0
+          ? `${pet.nome} está completando ${anos} ano${anos > 1 ? 's' : ''} hoje! Que tal um mimo especial?`
+          : `${pet.nome} está completando 1 aninho hoje! Celebre esse momento especial.`;
+
+        await notificationService.notificar(pet.userId, {
+          titulo,
+          mensagem,
+          tipo: 'SISTEMA',
+          pathKey: `/pets/${pet.id}`,
+        });
+
+        console.log(`🎂 [AniversariosJob] Notificado: ${pet.nome} (userId: ${pet.userId})`);
+      } catch (err) {
+        // Não interrompe os demais pets se um falhar
+        console.error(`❌ [AniversariosJob] Erro ao notificar pet ${pet.nome}:`, err.message);
+      }
+    }
+
+    console.log(`🎂 [AniversariosJob] ${aniversariantes.length} notificação(ões) enviada(s).`);
+  } catch (err) {
+    console.error('❌ [AniversariosJob] Erro geral:', err.message);
+  }
+};
+
+module.exports = aniversariosJob;
+
+
+================================================================
+ARQUIVO: src/jobs/clienteSumidoJob.js
+================================================================
+
+// src/jobs/clienteSumidoJob.js
+//
+// Roda uma vez por dia às 9h (agendado no server.js).
+// Busca usuários que utilizaram um cupom pela última vez há 30 dias
+// e envia uma notificação genérica de recuperação.
+
+const cupomResgateRepository = require('../repositories/cupomResgateRepository');
+const notificationService = require('../services/notificationService');
+
+const clienteSumidoJob = async () => {
+  console.log('😢 [ClienteSumidoJob] Verificando clientes sumidos...');
+
+  try {
+    const clientes = await cupomResgateRepository.findClientesSumidos(30);
+
+    if (clientes.length === 0) {
+      console.log('😢 [ClienteSumidoJob] Nenhum cliente sumido hoje.');
+      return;
+    }
+
+    for (const cliente of clientes) {
+      try {
+        await notificationService.notificar(cliente.userId, {
+          titulo: 'Sentimos sua falta! 🐾',
+          mensagem: 'Faz um tempinho que você não aproveita os cupons do Bitzy Club. Volte e confira as novidades!',
+          tipo: 'SISTEMA',
+          pathKey: '/clube',
+        });
+
+        console.log(`😢 [ClienteSumidoJob] Notificado userId: ${cliente.userId} (último uso: ${cliente.ultimoUso})`);
+      } catch (err) {
+        console.error(`❌ [ClienteSumidoJob] Erro ao notificar userId ${cliente.userId}:`, err.message);
+      }
+    }
+
+    console.log(`😢 [ClienteSumidoJob] ${clientes.length} cliente(s) notificado(s).`);
+  } catch (err) {
+    console.error('❌ [ClienteSumidoJob] Erro geral:', err.message);
+  }
+};
+
+module.exports = clienteSumidoJob;
+
+
+================================================================
+ARQUIVO: src/jobs/aniversariosJob.js
+================================================================
+
+// src/jobs/aniversariosJob.js
+//
+// Roda uma vez por dia às 8h (agendado no server.js).
+// Busca todos os pets que fazem aniversário hoje e notifica o tutor.
+
+const petRepository = require('../repositories/petRepository');
+const notificationService = require('../services/notificationService');
+
+const aniversariosJob = async () => {
+  console.log('🎂 [AniversariosJob] Verificando aniversários do dia...');
+
+  try {
+    const aniversariantes = await petRepository.findAniversariantes();
+
+    if (aniversariantes.length === 0) {
+      console.log('🎂 [AniversariosJob] Nenhum aniversário hoje.');
+      return;
+    }
+
+    for (const pet of aniversariantes) {
+      try {
+        const anos = pet.anos;
+        const especie = pet.especie === 'GATO' ? '🐱' : '🐶';
+
+        const titulo = `Feliz aniversário, ${pet.nome}! ${especie}🎂`;
+
+        const mensagem = anos > 0
+          ? `${pet.nome} está completando ${anos} ano${anos > 1 ? 's' : ''} hoje! Que tal um mimo especial?`
+          : `${pet.nome} está completando 1 aninho hoje! Celebre esse momento especial.`;
+
+        await notificationService.notificar(pet.userId, {
+          titulo,
+          mensagem,
+          tipo: 'SISTEMA',
+          pathKey: `/pets/${pet.id}`,
+        });
+
+        console.log(`🎂 [AniversariosJob] Notificado: ${pet.nome} (userId: ${pet.userId})`);
+      } catch (err) {
+        // Não interrompe os demais pets se um falhar
+        console.error(`❌ [AniversariosJob] Erro ao notificar pet ${pet.nome}:`, err.message);
+      }
+    }
+
+    console.log(`🎂 [AniversariosJob] ${aniversariantes.length} notificação(ões) enviada(s).`);
+  } catch (err) {
+    console.error('❌ [AniversariosJob] Erro geral:', err.message);
+  }
+};
+
+module.exports = aniversariosJob;
+
+
+================================================================
+ARQUIVO: src/jobs/clienteSumidoJob.js
+================================================================
+
+// src/jobs/clienteSumidoJob.js
+//
+// Roda uma vez por dia às 9h (agendado no server.js).
+// Busca usuários que utilizaram um cupom pela última vez há 30 dias
+// e envia uma notificação genérica de recuperação.
+
+const cupomResgateRepository = require('../repositories/cupomResgateRepository');
+const notificationService = require('../services/notificationService');
+
+const clienteSumidoJob = async () => {
+  console.log('😢 [ClienteSumidoJob] Verificando clientes sumidos...');
+
+  try {
+    const clientes = await cupomResgateRepository.findClientesSumidos(30);
+
+    if (clientes.length === 0) {
+      console.log('😢 [ClienteSumidoJob] Nenhum cliente sumido hoje.');
+      return;
+    }
+
+    for (const cliente of clientes) {
+      try {
+        await notificationService.notificar(cliente.userId, {
+          titulo: 'Sentimos sua falta! 🐾',
+          mensagem: 'Faz um tempinho que você não aproveita os cupons do Bitzy Club. Volte e confira as novidades!',
+          tipo: 'SISTEMA',
+          pathKey: '/clube',
+        });
+
+        console.log(`😢 [ClienteSumidoJob] Notificado userId: ${cliente.userId} (último uso: ${cliente.ultimoUso})`);
+      } catch (err) {
+        console.error(`❌ [ClienteSumidoJob] Erro ao notificar userId ${cliente.userId}:`, err.message);
+      }
+    }
+
+    console.log(`😢 [ClienteSumidoJob] ${clientes.length} cliente(s) notificado(s).`);
+  } catch (err) {
+    console.error('❌ [ClienteSumidoJob] Erro geral:', err.message);
+  }
+};
+
+module.exports = clienteSumidoJob;
+
+
+================================================================
+ARQUIVO: src/server.js
+================================================================
+
+const app = require('./app');
+const config = require('./config/env');
+const prisma = require('./config/database');
+const redis = require('./config/redis'); 
+const cron = require('node-cron');
+const expirarCuponsJob = require('./jobs/expirarCupons');
+const aniversariosJob = require('./jobs/aniversariosJob');
+const clienteSumidoJob  = require('./jobs/clienteSumidoJob');
+const alertasAdocaoJob  = require('./jobs/alertasAdocaoJob');
+
+const startServer = async () => {
+  await prisma.$connect();
+  console.log('✅ Banco de dados conectado');
+
+  await redis.ping(); // <- valida conexão na inicialização
+  console.log('✅ Redis conectado');
+  
+  cron.schedule('*/15 * * * *', expirarCuponsJob);
+  console.log('✅ Job de expiração de cupons agendado');
+
+  // Todo dia às 8h — notifica tutores com pets aniversariantes
+  cron.schedule('0 8 * * *', aniversariosJob, { timezone: 'America/Sao_Paulo' });
+  console.log('✅ Job de aniversários agendado (diário às 8h)');
+
+  // Todo dia às 9h — notifica clientes que sumiram há 30 dias
+  cron.schedule('0 9 * * *', clienteSumidoJob, { timezone: 'America/Sao_Paulo' });
+  console.log('✅ Job de cliente sumido agendado (diário às 9h)');
+
+  // A cada 30 min — avisa quem criou um alerta de adoção quando chega um animal compatível
+  cron.schedule('*/30 * * * *', alertasAdocaoJob);
+  console.log('✅ Job de alertas de adoção agendado (a cada 30 min)');
+
+  const server = app.listen(config.port, () => {
+    console.log(`🚀 Server running on port ${config.port} [${config.nodeEnv}]`);
+  });
+
+  process.on('unhandledRejection', (err) => {
+    console.error('UNHANDLED REJECTION 💥', err.name, err.message);
+    server.close(() => process.exit(1));
+  });
+
+  process.on('SIGTERM', async () => {
+    console.log('👋 SIGTERM — graceful shutdown');
+    await prisma.$disconnect();
+    server.close(() => process.exit(0));
+  });
+
+  process.on('SIGINT', async () => {
+    console.log('👋 SIGINT — graceful shutdown');
+    await prisma.$disconnect();
+    server.close(() => process.exit(0));
+  });
+};
+
+startServer().catch((err) => {
+  console.error('❌ Falha ao iniciar servidor:', err);
+  process.exit(1);
+});
+

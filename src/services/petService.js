@@ -2,6 +2,7 @@
 const petRepository = require('../repositories/petRepository');
 const { AppError } = require('../middlewares/errorHandler');
 const prisma = require('../config/database');
+const tutorClinicaService = require('./tutorClinicaService');
 class PetService {
 
   async createPet(userId, petData) {
@@ -106,12 +107,20 @@ class PetService {
       const pet = await petRepository.findByIdAndUser(petId, userId);
       if (!pet) throw new AppError('Pet não encontrado ou acesso negado', 404);
 
-      // 2. Busca as vacinas
-      return await petRepository.findVaccinesByPetId(petId);
+      // 2. Vacinas do próprio tutor + as aplicadas pelas clínicas vinculadas (somente leitura, origemClinica: true)
+      const [proprias, dasClinicas] = await Promise.all([
+        petRepository.findVaccinesByPetId(petId),
+        tutorClinicaService.vacinasDasClinicas(petId),
+      ]);
+      const doTutor = proprias.map((v) => ({ ...v, origemClinica: false }));
+      return [...doTutor, ...dasClinicas].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
   }
 
   async addDose(vaccineId, userId, data) {
-      // Opcional: Validar se a vacina pertence a um pet do usuário antes de criar
+      // Só o dono do pet adiciona dose (antes qualquer usuário logado podia adicionar a vacina de outro).
+      const vacina = await prisma.vacina.findUnique({ where: { id: vaccineId }, include: { pet: { select: { userId: true } } } });
+      if (!vacina) throw new AppError('Vacina não encontrada', 404);
+      if (vacina.pet.userId !== userId) throw new AppError('Acesso negado', 403);
       return await prisma.doseVacina.create({
         data: {
           vacinaId: vaccineId,
@@ -161,7 +170,9 @@ async deleteVaccine(vaccineId, userId) {
   async getRegistrosClinicos(petId, userId) {
       const pet = await petRepository.findByIdAndUser(petId, userId);
       if (!pet) throw new AppError('Pet não encontrado ou acesso negado', 404);
-      return await petRepository.findRegistrosClinicosByPetId(petId);
+      // Registros fechados e visíveis ao tutor, de todas as clínicas vinculadas (formato igual ao antigo + extras)
+      const { registros } = await tutorClinicaService.historico(userId, petId);
+      return registros;
     }
   }
 
