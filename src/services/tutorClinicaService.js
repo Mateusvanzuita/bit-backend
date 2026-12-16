@@ -13,6 +13,10 @@ const c = require('../utils/vetCommon');
 const CODIGO_VALIDADE_MS = 15 * 60 * 1000;
 const erro = (m, s = 400, code) => new AppError(m, s, code);
 
+const TITULO_ORIGEM = { CHAT: 'Conversa com o Chat Bitzy', ANALISE: 'Check-up com IA', DICA: 'Dica do Bitzy' };
+const NOME_ORIGEM = { CHAT: 'uma conversa do Chat Bitzy', ANALISE: 'um check-up com IA', DICA: 'uma dica do Bitzy' };
+const MAX_RESUMOS_POR_DIA = 20;
+
 // ── util ──────────────────────────────────────────────────────────────────────
 async function petDoTutor(petId, userId) {
   const pet = await prisma.pet.findFirst({ where: { id: String(petId), userId }, select: { id: true, nome: true, foto: true } });
@@ -36,6 +40,10 @@ const publica = (cl, km = null) => ({
 
 const VISIVEL = { ativo: true, perfilPublico: true, acessoBloqueado: false };
 
+// Quem aparece como profissional na página da clínica: veterinários ativos (papel VETERINARIO ou com CRMV informado).
+const DO_ATENDIMENTO = { status: 'ATIVO', OR: [{ papel: 'VETERINARIO' }, { crmv: { not: null } }] };
+const PROFISSIONAL = { id: true, nome: true, crmv: true, crmvUf: true, fotoUrl: true, especialidades: true, bio: true };
+
 const incluirAg = { clinica: { select: { id: true, nome: true, logoUrl: true, telefone: true, whatsapp: true, fusoOffsetMin: true } }, veterinario: { select: { nome: true } }, paciente: { select: { nome: true } }, pet: { select: { id: true, nome: true, foto: true } } };
 
 function serializarAg(a) {
@@ -52,21 +60,40 @@ class TutorClinicaService {
   async buscar(query) {
     const where = { ...VISIVEL };
     const busca = c.texto(query.busca, { label: 'A busca', max: 80 });
-    if (busca) where.OR = [{ nome: { contains: busca, mode: 'insensitive' } }, { cidade: { contains: busca, mode: 'insensitive' } }, { bairro: { contains: busca, mode: 'insensitive' } }, { servicos: { has: busca } }];
+    if (busca) where.OR = [
+      { nome: { contains: busca, mode: 'insensitive' } },
+      { cidade: { contains: busca, mode: 'insensitive' } },
+      { bairro: { contains: busca, mode: 'insensitive' } },
+      { servicos: { has: busca } },
+      { usuarios: { some: { ...DO_ATENDIMENTO, nome: { contains: busca, mode: 'insensitive' } } } },
+    ];
+    if (query.tipo) where.tipo = c.opcao(String(query.tipo), ['CLINICA', 'AUTONOMO'], { label: 'O tipo' });
     if (query.cidade) where.cidade = { equals: String(query.cidade), mode: 'insensitive' };
     if (query.estado) where.estado = String(query.estado).toUpperCase();
-    const lista = await prisma.clinica.findMany({ where, take: 200, orderBy: { nome: 'asc' } });
+    const lista = await prisma.clinica.findMany({
+      where, take: 200, orderBy: { nome: 'asc' },
+      include: { usuarios: { where: DO_ATENDIMENTO, select: { nome: true }, orderBy: { nome: 'asc' }, take: 3 } },
+    });
     const lat = Number(query.lat), lng = Number(query.lng);
     const geo = Number.isFinite(lat) && Number.isFinite(lng);
-    let itens = lista.map((cl) => publica(cl, geo && cl.latitude != null && cl.longitude != null ? distanciaKm(lat, lng, cl.latitude, cl.longitude) : null));
+    let itens = lista.map((cl) => ({
+      ...publica(cl, geo && cl.latitude != null && cl.longitude != null ? distanciaKm(lat, lng, cl.latitude, cl.longitude) : null),
+      profissionais: cl.usuarios.map((u) => u.nome),
+    }));
     if (geo) itens.sort((a, b) => (a.distanciaKm ?? 1e9) - (b.distanciaKm ?? 1e9));
     return { itens: itens.slice(0, 50) };
   }
 
-  async perfil(id) {
+  async perfil(id, userId) {
     const cl = await prisma.clinica.findFirst({ where: { id: String(id), ...VISIVEL } });
     if (!cl) throw erro('Clínica não encontrada.', 404);
-    return { clinica: publica(cl) };
+    const [equipe, vinculos] = await Promise.all([
+      prisma.vetUsuario.findMany({ where: { clinicaId: cl.id, ...DO_ATENDIMENTO }, select: PROFISSIONAL, orderBy: { nome: 'asc' } }),
+      userId
+        ? prisma.vinculoPaciente.findMany({ where: { status: 'ATIVO', pet: { userId }, paciente: { clinicaId: cl.id } }, select: { petId: true } })
+        : [],
+    ]);
+    return { clinica: { ...publica(cl), equipe }, petsVinculados: vinculos.map((v) => v.petId) };
   }
 
   async horarios(id, query) {
@@ -109,6 +136,53 @@ class TutorClinicaService {
       tipo: 'SOLICITACAO', pathKey: '/agenda', veterinarioId: livre.veterinarioId,
     });
     return { agendamento: serializarAg(ag) };
+  }
+
+  // ── Vincular pet direto pela página da clínica (sem código) ─────────────────
+  // O tutor escolhe o pet e confirma no app. O vínculo é imediato e a clínica é avisada; o tutor pode desvincular depois.
+  async vincularPet(userId, clinicaId, body = {}) {
+    const cl = await prisma.clinica.findFirst({ where: { id: String(clinicaId), ...VISIVEL }, select: { id: true, nome: true } });
+    if (!cl) throw erro('Clínica não encontrada.', 404);
+    const pet = await prisma.pet.findFirst({ where: { id: String(body.petId ?? ''), userId }, include: { user: { select: { nome: true, email: true } } } });
+    if (!pet) throw erro('Pet não encontrado.', 404);
+
+    // FUTURO (planos): aqui entra a checagem do limite de pets vinculados da clínica.
+
+    // Já vinculado: resposta idempotente.
+    const ativo = await prisma.vinculoPaciente.findFirst({ where: { petId: pet.id, status: 'ATIVO', paciente: { clinicaId: cl.id } }, select: { id: true } });
+    if (ativo) return { ok: true, clinicaNome: cl.nome, jaVinculado: true };
+
+    // Vínculo antigo (revogado) com esta clínica: reativa o mesmo paciente e preserva o histórico.
+    const antigo = await prisma.vinculoPaciente.findFirst({ where: { petId: pet.id, paciente: { clinicaId: cl.id } }, orderBy: { vinculadoEm: 'desc' }, select: { pacienteId: true } });
+    let pacienteId = antigo?.pacienteId ?? null;
+
+    if (pacienteId) {
+      const outro = await prisma.vinculoPaciente.findFirst({ where: { pacienteId, status: 'ATIVO', NOT: { petId: pet.id } }, select: { id: true } });
+      if (outro) throw erro('Este paciente já está vinculado a outro pet.', 409, 'JA_VINCULADO');
+    } else {
+      pacienteId = (await prisma.paciente.create({
+        data: {
+          clinicaId: cl.id, nome: pet.nome, especie: pet.especie, raca: pet.raca, sexo: pet.sexo, dataNascimento: pet.dataNascimento,
+          peso: pet.peso || null, cor: pet.cor, microchip: pet.microchip, castrado: pet.castrado, fotoUrl: pet.foto,
+          alergias: pet.alergiasRestricoes ?? [], doencasCronicas: pet.doencasCronicas ?? [],
+          tutorNome: pet.user.nome, tutorEmail: pet.user.email,
+        },
+        select: { id: true },
+      })).id;
+    }
+
+    await prisma.vinculoPaciente.upsert({
+      where: { pacienteId_petId: { pacienteId, petId: pet.id } },
+      create: { pacienteId, petId: pet.id, origem: 'TUTOR' },
+      update: { status: 'ATIVO', revogadoEm: null, revogadoPor: null, vinculadoEm: new Date(), origem: 'TUTOR' },
+    });
+
+    await c.notificarClinica(cl.id, {
+      titulo: 'Novo paciente vinculado pelo app',
+      mensagem: `${pet.user.nome} vinculou ${pet.nome} à clínica pelo app.`,
+      tipo: 'VINCULO', pathKey: `/pacientes/${pacienteId}`, email: false,
+    });
+    return { ok: true, clinicaNome: cl.nome, jaVinculado: false };
   }
 
   async _doTutor(userId, id) {
@@ -306,6 +380,110 @@ class TutorClinicaService {
     try { dec = jwt.verify(String(token), env.vetPortal.jwtSecret, { algorithms: ['HS256'], issuer: 'bitzy-doc' }); } catch { throw erro('Link expirado. Abra o documento de novo pelo app.', 410); }
     if (dec.typ !== 'doc-pdf') throw erro('Link inválido.', 400);
     return prontuario.documentoParaPdf({ id: String(dec.sub), visivelTutor: true });
+  }
+
+  /**
+   * Pendências do tutor por pet (número vermelho em "Pets" no menu do app):
+   *  - retorno recomendado (vencido há até 90 dias ou nos próximos 7) sem consulta marcada nem atendimento depois dele;
+   *  - atendimento aguardando resposta do tutor: a clínica agendou e ele ainda não confirmou, ou ela propôs outro horário.
+   * Novidades não vistas ficam de fora: têm a bolinha própria dentro do pet e contariam o mesmo evento duas vezes.
+   */
+  async pendencias(userId) {
+    const pets = await prisma.pet.findMany({ where: { userId }, select: { id: true } });
+    const petIds = pets.map((p) => p.id);
+    if (!petIds.length) return { total: 0, porPet: {} };
+
+    const vinculos = await prisma.vinculoPaciente.findMany({ where: { petId: { in: petIds }, status: 'ATIVO' }, select: { pacienteId: true, petId: true } });
+    const petDoPaciente = new Map(vinculos.map((v) => [v.pacienteId, v.petId]));
+    const pacienteIds = [...petDoPaciente.keys()];
+
+    const porPet = {};
+    const somar = (petId, tipo) => {
+      if (!petId) return;
+      const p = (porPet[petId] ??= { total: 0, retornos: 0, atendimentos: 0 });
+      p[tipo] += 1;
+      p.total += 1;
+    };
+    const agora = new Date();
+
+    // 1) Atendimentos esperando resposta do tutor
+    const aguardando = await prisma.agendamentoVet.findMany({
+      where: {
+        fim: { gte: agora },
+        AND: [
+          { OR: [{ status: 'REMARCACAO_PROPOSTA' }, { status: 'AGENDADO', origem: 'CLINICA' }] },
+          { OR: [{ petId: { in: petIds } }, ...(pacienteIds.length ? [{ pacienteId: { in: pacienteIds } }] : [])] },
+        ],
+      },
+      select: { petId: true, pacienteId: true },
+    });
+    for (const a of aguardando) somar(a.petId ?? petDoPaciente.get(a.pacienteId), 'atendimentos');
+
+    // 2) Retornos recomendados ainda sem consulta (só o registro mais recente de cada paciente)
+    if (pacienteIds.length) {
+      const regs = await prisma.registroClinico.findMany({
+        where: {
+          pacienteId: { in: pacienteIds },
+          status: 'FECHADO',
+          visivelTutor: true,
+          retornoRecomendadoEm: { gte: new Date(agora.getTime() - 90 * 86400000), lte: new Date(agora.getTime() + 7 * 86400000) },
+        },
+        orderBy: { data: 'desc' },
+        select: { id: true, pacienteId: true, data: true },
+      });
+      const vistos = new Set();
+      for (const r of regs) {
+        if (vistos.has(r.pacienteId)) continue;
+        vistos.add(r.pacienteId);
+        const marcado = await prisma.agendamentoVet.findFirst({
+          where: { pacienteId: r.pacienteId, inicio: { gte: r.data }, status: { in: ['SOLICITADO', 'AGENDADO', 'CONFIRMADO', 'REMARCACAO_PROPOSTA', 'CONCLUIDO'] } },
+          select: { id: true },
+        });
+        const voltou = marcado ?? (await prisma.registroClinico.findFirst({ where: { pacienteId: r.pacienteId, status: 'FECHADO', data: { gt: r.data }, NOT: { id: r.id } }, select: { id: true } }));
+        if (!voltou) somar(petDoPaciente.get(r.pacienteId), 'retornos');
+      }
+    }
+
+    const total = Object.values(porPet).reduce((s, p) => s + p.total, 0);
+    return { total, porPet };
+  }
+
+
+
+  // ── Compartilhar resumo da IA (chat, análise ou dica) com a clínica vinculada ─────────────
+  async compartilharResumo(userId, petId, body = {}) {
+    const pet = await petDoTutor(petId, userId);
+    const origem = c.opcao(body.origem, ['CHAT', 'ANALISE', 'DICA'], { label: 'A origem', obrigatorio: true });
+    const titulo = c.texto(body.titulo, { label: 'o título', max: 120 }) ?? TITULO_ORIGEM[origem];
+    const texto = c.texto(body.texto, { label: 'o texto', min: 1, max: 20000, obrigatorio: true });
+    const clinicaId = String(body.clinicaId ?? '');
+
+    // Só envia para clínica com vínculo ATIVO com este pet.
+    const vinculo = await prisma.vinculoPaciente.findFirst({
+      where: { petId: pet.id, status: 'ATIVO', paciente: { clinicaId } },
+      select: { pacienteId: true, paciente: { select: { clinica: { select: { id: true, nome: true } } } } },
+    });
+    if (!vinculo) throw erro('Este pet não está vinculado a essa clínica.', 403, 'SEM_VINCULO');
+
+    // Freio simples contra abuso.
+    const recentes = await prisma.resumoCompartilhado.count({ where: { userId, criadoEm: { gte: new Date(Date.now() - 24 * 3600 * 1000) } } });
+    if (recentes >= MAX_RESUMOS_POR_DIA) throw erro('Você já enviou muitos resumos hoje. Tente novamente amanhã.', 429);
+
+    const tutor = await prisma.user.findUnique({ where: { id: userId }, select: { nome: true } });
+    const resumo = await prisma.resumoCompartilhado.create({
+      data: { clinicaId: vinculo.paciente.clinica.id, pacienteId: vinculo.pacienteId, petId: pet.id, userId, tutorNome: tutor?.nome ?? 'Tutor', origem, titulo, texto },
+      select: { id: true },
+    });
+
+    // Sino do portal + e-mail para os administradores. O e-mail não leva o conteúdo, só o aviso.
+    await c.notificarClinica(clinicaId, {
+      titulo: 'Tutor compartilhou um resumo',
+      mensagem: `${tutor?.nome ?? 'O tutor'} compartilhou ${NOME_ORIGEM[origem]} de ${pet.nome}. Abra o paciente para ler.`,
+      tipo: 'RESUMO',
+      pathKey: `/pacientes/${vinculo.pacienteId}?aba=resumos`,
+    });
+
+    return { ok: true, resumoId: resumo.id, clinicaNome: vinculo.paciente.clinica.nome };
   }
 
   // ── Novidades (bolinha vermelha) ────────────────────────────────────────────

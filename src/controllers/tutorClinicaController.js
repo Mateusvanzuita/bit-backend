@@ -10,9 +10,10 @@ const uid = (req) => req.user.id;
 
 module.exports = {
   buscarClinicas: h((req) => svc.buscar(req.query)),
-  perfilClinica: h((req) => svc.perfil(req.params.id)),
+  perfilClinica: h((req) => svc.perfil(req.params.id, uid(req))),
   horariosClinica: h((req) => svc.horarios(req.params.id, req.query)),
   solicitar: h((req) => svc.solicitar(uid(req), req.params.id, req.body ?? {}), 201),
+  vincularClinica: h((req) => svc.vincularPet(uid(req), req.params.id, req.body ?? {}), 201),
 
   listarAgendamentos: h((req) => svc.listarAgendamentos(uid(req), req.query)),
   confirmar: h((req) => svc.confirmar(uid(req), req.params.id)),
@@ -47,6 +48,8 @@ module.exports = {
     const pdf = await gerarPdfDocumento(dados);
     res.set({ 'Content-Type': 'application/pdf', 'Content-Disposition': `inline; filename="${dados.doc.numero}.pdf"`, 'Cache-Control': 'private, no-store' }).send(pdf);
   }),
+  compartilharResumo: h((req) => svc.compartilharResumo(uid(req), req.params.id, req.body ?? {}), 201),
   novidadesResumo: h((req) => svc.novidadesResumo(uid(req))),
+  pendencias: h((req) => svc.pendencias(uid(req))),
   novidadesVistas: h((req) => svc.marcarNovidadesVistas(uid(req), req.params.id, req.body?.tipos)),
 };

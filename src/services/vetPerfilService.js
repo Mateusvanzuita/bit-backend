@@ -7,6 +7,7 @@ const c = require('../utils/vetCommon');
 
 const UF = ['AC','AL','AP','AM','BA','CE','DF','ES','GO','MA','MT','MS','MG','PA','PB','PR','PE','PI','RJ','RN','RS','RO','RR','SC','SP','SE','TO'];
 const BCRYPT_COST = 12;
+const PERFIL_SELECT = { id: true, nome: true, email: true, papel: true, crmv: true, crmvUf: true, assinaturaUrl: true, fotoUrl: true, especialidades: true, bio: true };
 
 function serializarClinica(cl) {
   return {
@@ -65,7 +66,7 @@ class VetPerfilService {
   }
 
   async obterPerfil(usuarioId) {
-    const u = await prisma.vetUsuario.findUnique({ where: { id: usuarioId }, select: { id: true, nome: true, email: true, papel: true, crmv: true, crmvUf: true, assinaturaUrl: true } });
+    const u = await prisma.vetUsuario.findUnique({ where: { id: usuarioId }, select: PERFIL_SELECT });
     return { usuario: u };
   }
 
@@ -77,8 +78,10 @@ class VetPerfilService {
       if (d.crmv && !/^[0-9A-Za-z.-]{1,20}$/.test(d.crmv)) throw c.falha('CRMV inválido.');
     }
     if (c.tem(body, 'crmvUf')) d.crmvUf = c.opcao(body.crmvUf ? String(body.crmvUf).toUpperCase() : null, UF, { label: 'A UF do CRMV' });
-    if (c.tem(body, 'assinaturaUrl')) d.assinaturaUrl = c.urlCloudinary(body.assinaturaUrl, { label: 'A assinatura' });
-    const u = await prisma.vetUsuario.update({ where: { id: usuarioId }, data: d, select: { id: true, nome: true, email: true, papel: true, crmv: true, crmvUf: true, assinaturaUrl: true } });
+    if (c.tem(body, 'assinaturaUrl')) d.assinaturaUrl = c.urlCloudinary(body.assinaturaUrl, { label: 'A assinatura' });    if (c.tem(body, 'assinaturaUrl')) d.assinaturaUrl = c.urlCloudinary(body.assinaturaUrl, { label: 'A assinatura' });
+    if (c.tem(body, 'fotoUrl')) d.fotoUrl = c.urlCloudinary(body.fotoUrl, { label: 'A foto' });
+    if (c.tem(body, 'especialidades')) d.especialidades = c.lista(body.especialidades, { label: 'As especialidades', maxItens: 8, maxTam: 60 }) ?? [];
+    if (c.tem(body, 'bio')) d.bio = c.texto(body.bio, { label: 'A apresentação', max: 600 });    const u = await prisma.vetUsuario.update({ where: { id: usuarioId }, data: d, select: PERFIL_SELECT });
     return { usuario: u };
   }
 

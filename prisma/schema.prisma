@@ -1684,6 +1684,7 @@ model Clinica {
   notificacoes    NotificacaoVet[]
   codigosVinculo  CodigoVinculo[]
   auditoria       AuditoriaVet[]
+  resumosCompartilhados ResumoCompartilhado[]
 
   @@index([ativo, perfilPublico])
   @@index([cidade, estado])
@@ -1705,6 +1706,11 @@ model VetUsuario {
   crmv          String?
   crmvUf        String?
   assinaturaUrl String?
+
+  // Perfil público: aparece na página da clínica no app
+  fotoUrl        String?
+  especialidades String[] @default([])
+  bio            String?  @db.Text
 
   conviteTokenHash String?   @unique
   conviteExpiraEm  DateTime?
@@ -1788,6 +1794,7 @@ model Paciente {
   documentos   DocumentoClinico[]
   agendamentos AgendamentoVet[]
   codigos      CodigoVinculo[]
+  resumosCompartilhados ResumoCompartilhado[]
 
   @@index([clinicaId, nome])
   @@map("pacientes")
@@ -2078,4 +2085,36 @@ model AuditoriaVet {
 
   @@index([clinicaId, criadoEm])
   @@map("auditoria_vet")
+}
+
+// Resumo da IA (chat, análise ou dica) que o tutor compartilhou com a clínica vinculada ao pet.
+// É um registro à parte: não entra no prontuário, e a clínica só vê o que o tutor decidiu enviar.
+enum OrigemResumo {
+  CHAT
+  ANALISE
+  DICA
+}
+
+model ResumoCompartilhado {
+  id         String       @id @default(uuid())
+  clinicaId  String
+  clinica    Clinica      @relation(fields: [clinicaId], references: [id], onDelete: Cascade)
+  pacienteId String
+  paciente   Paciente     @relation(fields: [pacienteId], references: [id], onDelete: Cascade)
+
+  petId      String?      // referência solta ao pet do app (sem FK: o resumo sobrevive se o pet for apagado)
+  userId     String?      // tutor que enviou
+  tutorNome  String
+
+  origem     OrigemResumo
+  titulo     String
+  texto      String       @db.Text
+
+  lidoEm     DateTime?
+  criadoEm   DateTime     @default(now())
+
+  @@index([clinicaId, lidoEm, criadoEm])
+  @@index([pacienteId, criadoEm])
+  @@index([userId, criadoEm])
+  @@map("resumos_compartilhados")
 }

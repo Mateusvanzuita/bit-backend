@@ -16,6 +16,7 @@ clinicas.get('/', c.buscarClinicas);
 clinicas.get('/:id', c.perfilClinica);
 clinicas.get('/:id/horarios', c.horariosClinica);
 clinicas.post('/:id/solicitacoes', c.solicitar);
+clinicas.post('/:id/vinculo', vinculoCodigoLimiter, c.vincularClinica);
 
 // ── Atendimentos do tutor ───────────────────────────────────────────────────
 const agendamentos = express.Router();

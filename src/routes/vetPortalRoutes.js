@@ -51,6 +51,8 @@ router.get('/pacientes/:id/linha-do-tempo', c.linhaDoTempo);
 router.get('/pacientes/:id/peso', c.seriePeso);
 router.get('/pacientes/:id/vacinas', c.listarVacinasPaciente);
 router.post('/pacientes/:id/resumo-ia', c.resumoIa);
+router.get('/pacientes/:id/resumos', c.listarResumos);
+router.patch('/resumos/:id/lido', c.marcarResumoLido);
 
 // Agenda (estáticas antes de /:id)
 router.get('/agenda', c.listarAgenda);

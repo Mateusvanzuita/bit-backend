@@ -6,6 +6,7 @@ const TIPOS = {
   'paciente-foto': 'pacientes',
   assinatura: 'assinaturas',
   anexo: 'anexos',
+  'vet-foto': 'profissionais',
 };
 
 module.exports = { TIPOS };

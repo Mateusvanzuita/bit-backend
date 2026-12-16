@@ -15,6 +15,7 @@ router.get('/', petController.listAll);
 
 // --- NOVIDADES DA CLÍNICA ("bolinha vermelha"): estática, ANTES de /:id ---
 router.get('/novidades/resumo', tutorClinica.novidadesResumo);
+router.get('/pendencias', tutorClinica.pendencias);
 
 // --- ROTAS ESTÁTICAS DE VACINAS E DOSES (devem vir ANTES de /:id) ---
 router.delete('/vaccines/:vaccineId/doses/:doseId', petController.deleteDose);
@@ -33,6 +34,7 @@ router.get('/:id/documentos', tutorClinica.listarDocumentos);
 router.get('/:id/documentos/:docId/pdf', tutorClinica.documentoPdf);
 router.get('/:id/documentos/:docId/link', tutorClinica.linkDocumento);
 router.post('/:id/novidades/vistas', tutorClinica.novidadesVistas);
+router.post('/:id/compartilhar-resumo', tutorClinica.compartilharResumo);
 // Compatibilidade com o app já publicado (1 clínica por pet): GET devolve a vinculação mais recente, DELETE revoga.
 router.get('/:id/vinculo-clinica', petController.getVinculoClinica);
 router.delete('/:id/vinculo-clinica', petController.desvincularClinica);

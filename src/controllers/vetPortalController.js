@@ -9,6 +9,7 @@ const agenda = require('../services/vetAgendaService');
 const prontuario = require('../services/vetProntuarioService');
 const painel = require('../services/vetPainelService');
 const perfil = require('../services/vetPerfilService');
+const resumos = require('../services/vetResumoService');
 const equipe = require('../services/vetEquipeService');
 const { gerarPdfDocumento } = require('../utils/vetPdf');
 
@@ -38,6 +39,8 @@ module.exports = {
   seriePeso: h((req) => paciente.seriePeso(cl(req), req.params.id)),
   resumoIa: h((req) => paciente.resumoIa(cl(req), us(req), req.params.id)),
   listarVacinasPaciente: h((req) => prontuario.listarVacinas(cl(req), req.params.id)),
+  listarResumos: h((req) => resumos.listar(cl(req), req.params.id)),
+  marcarResumoLido: h((req) => resumos.marcarLido(cl(req), req.params.id)),
 
   // Agenda
   horarios: h((req) => agenda.horarios(cl(req), req.query)),
