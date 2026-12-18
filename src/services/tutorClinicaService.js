@@ -40,6 +40,15 @@ const publica = (cl, km = null) => ({
 
 const VISIVEL = { ativo: true, perfilPublico: true, acessoBloqueado: false };
 
+/**
+ * Visibilidade para um tutor: clínica pública OU já vinculada (vínculo ativo) a algum pet dele.
+ * Uso: { ativo: true, acessoBloqueado: false, OR: visivelPara(userId) }
+ */
+const visivelPara = (userId) => [
+  { perfilPublico: true },
+  ...(userId ? [{ pacientes: { some: { vinculos: { some: { status: 'ATIVO', pet: { userId } } } } } }] : []),
+];
+
 // Quem aparece como profissional na página da clínica: veterinários ativos (papel VETERINARIO ou com CRMV informado).
 const DO_ATENDIMENTO = { status: 'ATIVO', OR: [{ papel: 'VETERINARIO' }, { crmv: { not: null } }] };
 const PROFISSIONAL = { id: true, nome: true, crmv: true, crmvUf: true, fotoUrl: true, especialidades: true, bio: true };
@@ -57,16 +66,17 @@ function serializarAg(a) {
 
 class TutorClinicaService {
   // ── Busca de clínicas ───────────────────────────────────────────────────────
-  async buscar(query) {
-    const where = { ...VISIVEL };
+  async buscar(query, userId) {
+    // Públicas + as já vinculadas a algum pet do tutor (ele sempre acha a própria clínica).
+    const where = { ativo: true, acessoBloqueado: false, AND: [{ OR: visivelPara(userId) }] };
     const busca = c.texto(query.busca, { label: 'A busca', max: 80 });
-    if (busca) where.OR = [
+    if (busca) where.AND.push({ OR: [
       { nome: { contains: busca, mode: 'insensitive' } },
       { cidade: { contains: busca, mode: 'insensitive' } },
       { bairro: { contains: busca, mode: 'insensitive' } },
       { servicos: { has: busca } },
       { usuarios: { some: { ...DO_ATENDIMENTO, nome: { contains: busca, mode: 'insensitive' } } } },
-    ];
+    ] });
     if (query.tipo) where.tipo = c.opcao(String(query.tipo), ['CLINICA', 'AUTONOMO'], { label: 'O tipo' });
     if (query.cidade) where.cidade = { equals: String(query.cidade), mode: 'insensitive' };
     if (query.estado) where.estado = String(query.estado).toUpperCase();
@@ -76,16 +86,24 @@ class TutorClinicaService {
     });
     const lat = Number(query.lat), lng = Number(query.lng);
     const geo = Number.isFinite(lat) && Number.isFinite(lng);
+    const vinculadas = userId ? await this._clinicasVinculadas(userId) : new Set();
     let itens = lista.map((cl) => ({
       ...publica(cl, geo && cl.latitude != null && cl.longitude != null ? distanciaKm(lat, lng, cl.latitude, cl.longitude) : null),
       profissionais: cl.usuarios.map((u) => u.nome),
+      vinculada: vinculadas.has(cl.id),
     }));
-    if (geo) itens.sort((a, b) => (a.distanciaKm ?? 1e9) - (b.distanciaKm ?? 1e9));
+    // Vinculadas ("favoritas") sempre primeiro; dentro de cada grupo, por distância quando há GPS.
+    itens.sort((a, b) => Number(b.vinculada) - Number(a.vinculada) || (geo ? (a.distanciaKm ?? 1e9) - (b.distanciaKm ?? 1e9) : 0));
     return { itens: itens.slice(0, 50) };
   }
 
+  async _clinicasVinculadas(userId) {
+    const vs = await prisma.vinculoPaciente.findMany({ where: { status: 'ATIVO', pet: { userId } }, select: { paciente: { select: { clinicaId: true } } } });
+    return new Set(vs.map((v) => v.paciente.clinicaId));
+  }
+
   async perfil(id, userId) {
-    const cl = await prisma.clinica.findFirst({ where: { id: String(id), ...VISIVEL } });
+    const cl = await prisma.clinica.findFirst({ where: { id: String(id), ativo: true, acessoBloqueado: false, OR: visivelPara(userId) } });
     if (!cl) throw erro('Clínica não encontrada.', 404);
     const [equipe, vinculos] = await Promise.all([
       prisma.vetUsuario.findMany({ where: { clinicaId: cl.id, ...DO_ATENDIMENTO }, select: PROFISSIONAL, orderBy: { nome: 'asc' } }),
@@ -93,11 +111,11 @@ class TutorClinicaService {
         ? prisma.vinculoPaciente.findMany({ where: { status: 'ATIVO', pet: { userId }, paciente: { clinicaId: cl.id } }, select: { petId: true } })
         : [],
     ]);
-    return { clinica: { ...publica(cl), equipe }, petsVinculados: vinculos.map((v) => v.petId) };
+    return { clinica: { ...publica(cl), equipe, vinculada: vinculos.length > 0 }, petsVinculados: vinculos.map((v) => v.petId) };
   }
 
-  async horarios(id, query) {
-    const cl = await prisma.clinica.findFirst({ where: { id: String(id), ...VISIVEL } });
+  async horarios(id, query, userId) {
+    const cl = await prisma.clinica.findFirst({ where: { id: String(id), ativo: true, acessoBloqueado: false, OR: visivelPara(userId) } });
     if (!cl || !cl.aceitaSolicitacoes) throw erro('Esta clínica não está recebendo pedidos pelo app.', 404);
     const h = await agenda.horariosLivres(cl, query.data);
     return { horarios: h.map(({ inicio, fim }) => ({ inicio, fim })) }; // o app não precisa saber qual profissional
@@ -105,7 +123,7 @@ class TutorClinicaService {
 
   // ── Pedido de atendimento ───────────────────────────────────────────────────
   async solicitar(userId, clinicaId, body) {
-    const cl = await prisma.clinica.findFirst({ where: { id: String(clinicaId), ...VISIVEL, aceitaSolicitacoes: true } });
+    const cl = await prisma.clinica.findFirst({ where: { id: String(clinicaId), ativo: true, acessoBloqueado: false, aceitaSolicitacoes: true, OR: visivelPara(userId) } });
     if (!cl) throw erro('Esta clínica não está recebendo pedidos pelo app.', 404);
     const pet = await petDoTutor(body.petId, userId);
     const tipo = c.opcao(body.tipo, agenda.TIPOS, { label: 'O tipo', padrao: 'CONSULTA' });

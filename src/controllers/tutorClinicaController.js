@@ -9,9 +9,9 @@ const h = (fn, status = 200) => asyncHandler(async (req, res) => ok(res, await f
 const uid = (req) => req.user.id;
 
 module.exports = {
-  buscarClinicas: h((req) => svc.buscar(req.query)),
+  buscarClinicas: h((req) => svc.buscar(req.query, uid(req))),
   perfilClinica: h((req) => svc.perfil(req.params.id, uid(req))),
-  horariosClinica: h((req) => svc.horarios(req.params.id, req.query)),
+  horariosClinica: h((req) => svc.horarios(req.params.id, req.query, uid(req))),
   solicitar: h((req) => svc.solicitar(uid(req), req.params.id, req.body ?? {}), 201),
   vincularClinica: h((req) => svc.vincularPet(uid(req), req.params.id, req.body ?? {}), 201),
 
